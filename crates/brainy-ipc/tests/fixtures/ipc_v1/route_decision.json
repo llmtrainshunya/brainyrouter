@@ -1,0 +1,17 @@
+{
+  "slot_id": "slot-tokenhub-intl-01",
+  "provider_kind": "tencent_tokenhub",
+  "target_url": "https://tokenhub-intl.tencentcloudmaas.com/v1/chat/completions",
+  "auth_header": "Bearer redacted-test-token",
+  "extra_headers": {},
+  "resolved_upstream_model": "deepseek-v3.2",
+  "served_model_alias": "deepseek-v3.2",
+  "is_fallback": false,
+  "route_buy_input_nano_per_1m": 140000000,
+  "route_buy_output_nano_per_1m": 280000000,
+  "injected_body_fields": {
+    "user": "br_9a8f",
+    "include_usage": true
+  },
+  "timeout_ttft_ms": 60000
+}

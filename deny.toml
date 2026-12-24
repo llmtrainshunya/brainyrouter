@@ -1,0 +1,40 @@
+# Supply-chain & PQC architecture policy (enforced in CI via cargo-deny and xtask)
+[graph]
+all-features = false
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "BSL-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # PQC constraint (C-03 / DEC-032): rustls MUST use aws-lc-rs (X25519MLKEM768), never ring or OpenSSL
+    { name = "ring", reason = "Lacks ML-KEM post-quantum support; use aws-lc-rs with rustls" },
+    { name = "openssl-sys", reason = "Forbidden C OpenSSL dependency; use rustls + aws-lc-rs" },
+    { name = "native-tls", reason = "Use rustls + aws-lc-rs for PQC TLS" },
+    # Minimalism constraint (C-07 / DEC-013): raw rusqlite only, no heavy ORMs
+    { name = "diesel", reason = "Heavy ORM forbidden; use raw rusqlite with numbered SQL migrations" },
+    { name = "sea-orm", reason = "Heavy ORM forbidden; use raw rusqlite with numbered SQL migrations" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

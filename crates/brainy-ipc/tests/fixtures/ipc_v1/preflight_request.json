@@ -1,0 +1,10 @@
+{
+  "key_prefix": "sk-br-9a8f",
+  "key_hash_hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "requested_model": "deepseek-v3.2",
+  "endpoint_kind": "chat",
+  "client_ip": "203.0.113.42",
+  "est_input_tokens": 1200,
+  "request_id": "01949c7a-8b12-7f00-9c1a-4b3e2d1a0001",
+  "gateway_instance_id": "gw-01"
+}

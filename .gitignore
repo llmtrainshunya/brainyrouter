@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.age
+.env
+.env.*
+web/node_modules
+web/dist

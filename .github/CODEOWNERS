@@ -1,0 +1,8 @@
+# Module ownership rules for trunk-based development
+* @llmtrainshunya
+/AGENTS.md @llmtrainshunya
+/docs/ @llmtrainshunya
+/crates/brainy-types/ @llmtrainshunya
+/crates/brainy-ipc/ @llmtrainshunya
+/xtask/ @llmtrainshunya
+/deny.toml @llmtrainshunya
