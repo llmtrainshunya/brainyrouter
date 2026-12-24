@@ -303,12 +303,36 @@ fn check_layer_graph() -> Result<(), String> {
     let mut errors = Vec::new();
     let mut graph_summary: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    // Check entire resolved dependency tree for banned crates (PQC & ORM policy).
-    for pkg in &meta.packages {
-        if BANNED_CRATES.contains(&pkg.name.as_str()) {
+    // Check actual compiled dependency tree (normal + build) for banned crates (PQC & ORM policy).
+    // Uses `cargo tree` so unactivated weak optional deps (e.g., rustls-webpki's `ring?/alloc`) do not false-positive.
+    let tree_out = Command::new("cargo")
+        .args([
+            "tree",
+            "--workspace",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ])
+        .current_dir(&root)
+        .output()
+        .map_err(|e| format!("failed to run cargo tree: {e}"))?;
+    if !tree_out.status.success() {
+        return Err(format!(
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&tree_out.stderr)
+        ));
+    }
+    let mut seen_banned = BTreeSet::new();
+    for line in String::from_utf8_lossy(&tree_out.stdout).lines() {
+        if let Some(crate_name) = line.split_whitespace().next()
+            && BANNED_CRATES.contains(&crate_name)
+            && seen_banned.insert(crate_name.to_string())
+        {
             errors.push(format!(
-                "banned crate '{}' found in resolved dependency graph (violates C-03/C-07)",
-                pkg.name
+                "banned crate '{crate_name}' found in compiled dependency tree (violates C-03/C-07)"
             ));
         }
     }

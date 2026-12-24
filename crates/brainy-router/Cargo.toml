@@ -1,0 +1,18 @@
+[package]
+name = "brainy-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+brainy-types = { workspace = true }
+brainy-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+toml = { workspace = true }
+
+[lints]
+workspace = true

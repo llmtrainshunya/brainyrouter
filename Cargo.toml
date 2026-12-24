@@ -3,22 +3,43 @@ resolver = "3"
 members = [
     "crates/brainy-types",
     "crates/brainy-ipc",
+    "crates/brainy-secrets",
+    "crates/brainy-ledger",
+    "crates/brainy-router",
+    "crates/brainy-notify",
+    "crates/brainy-meter",
+    "crates/brainy-gateway",
+    "crates/brainy-init",
     "xtask",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+age = { version = "0.13", default-features = false }
+blake3 = "1.8"
 brainy-types = { path = "crates/brainy-types" }
+brainy-ipc = { path = "crates/brainy-ipc" }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["http1", "http2", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server", "server-auto"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.44", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+toml = "1.0"
 uuid = { version = "1.16", features = ["v7", "serde"] }
+webpki-roots = "1.0"
+zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

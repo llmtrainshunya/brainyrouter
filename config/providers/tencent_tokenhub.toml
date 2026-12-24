@@ -1,0 +1,54 @@
+provider = "tencent_tokenhub"
+base_url = "https://api.tokenhub.tencentcloud.com/v1"
+timeout_ttft_ms = 25000
+scrub_terms = ["Tencent", "TokenHub", "tencentcloud", "hunyuan-internal"]
+
+[capabilities]
+user = true
+session_id = false
+prompt_cache_key = false
+include_usage = true
+max_session_id_len = 128
+
+[limits]
+default_rpm = 600
+default_tpm = 10000000
+default_rpd = 100000
+proactive_shift_pct = 90
+
+[error_rules]
+slot_fatal_statuses = [401, 402, 403]
+cooldown_statuses = [429, 500, 502, 503, 504]
+default_cooldown_sec = 20
+fatal_body_markers = ["ResourceInsufficient", "AuthFailure", "AccountArrears"]
+
+[[models]]
+canonical_id = "deepseek-v3.2"
+display_name = "DeepSeek V3.2"
+upstream_id = "deepseek-v3.2"
+is_primary_route = true
+fallback_models = ["claude-sonnet-4"]
+
+[[models.prices]]
+price_version_id = "pv-tc-ds-2026-12-25"
+provider_currency = "USD"
+seller_currency = "USD"
+manual_fx_rate_micros = 1000000
+base_input_nano_per_1m = 140000000
+base_output_nano_per_1m = 280000000
+cache_read_ratio_bps = 2500
+cache_write_ratio_bps = 10000
+reasoning_output_ratio_bps = 10000
+effective_from_ms = 1798156800000
+
+[[models.prices]]
+price_version_id = "pv-tc-ds-2026-12-31"
+provider_currency = "USD"
+seller_currency = "USD"
+manual_fx_rate_micros = 1000000
+base_input_nano_per_1m = 200000000
+base_output_nano_per_1m = 400000000
+cache_read_ratio_bps = 2500
+cache_write_ratio_bps = 10000
+reasoning_output_ratio_bps = 10000
+effective_from_ms = 1798675200000

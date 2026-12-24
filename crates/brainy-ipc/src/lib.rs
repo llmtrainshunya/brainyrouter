@@ -11,4 +11,6 @@ pub mod transport;
 
 pub use envelope::{IPC_PROTOCOL_VERSION, IpcError, IpcRequest, IpcResponse};
 pub use framing::{FramingError, MAX_FRAME_BYTES, read_frame, write_frame};
-pub use transport::{IpcClient, IpcTransportError, RetryPolicy, bind_unix_socket};
+pub use transport::{
+    IpcClient, IpcTransportError, RetryPolicy, bind_unix_socket, serve_unix_socket,
+};

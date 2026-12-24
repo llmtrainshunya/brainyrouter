@@ -1,0 +1,31 @@
+[package]
+name = "brainy-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+brainy-types = { workspace = true }
+brainy-ipc = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+brainy-secrets = { path = "../brainy-secrets" }
+brainy-ledger = { path = "../brainy-ledger" }
+brainy-router = { path = "../brainy-router" }
+
+[lints]
+workspace = true

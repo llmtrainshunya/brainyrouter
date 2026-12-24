@@ -1,15 +1,18 @@
 // AI Context & Invariants
-// Role: Minimal AF_UNIX socket client (with bounded hot-swap ECONNREFUSED retry) and 0600 server binder.
+// Role: Minimal AF_UNIX socket client (bounded hot-swap ECONNREFUSED retry) and bounded concurrent 0600 server runner.
 // Pre: Socket paths live inside a private runtime directory (e.g., /run/brainyrouter/*.sock).
-// Post: Connects and exchanges correlated v1 IpcRequest/IpcResponse frames with strict timeouts.
-// Invariants: INV-I3 (bounded retry on ECONNREFUSED), socket file mode 0600 on bind, no unbounded retries.
+// Post: Exchanges correlated v1 IpcRequest/IpcResponse frames with strict timeouts and graceful shutdown draining.
+// Invariants: INV-I3 (bounded retry on ECONNREFUSED), C-01 (bounded concurrency semaphore), 0600 socket permissions.
 
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Semaphore, watch};
 
 use crate::envelope::{IpcRequest, IpcResponse};
 use crate::framing::{FramingError, read_frame, write_frame};
@@ -43,15 +46,72 @@ pub enum IpcTransportError {
     CorrelationMismatch { expected: u64, got: u64 },
 }
 
-/// Binds an `AF_UNIX` listener, removing any stale socket file first and enforcing `0600` mode.
+/// Binds an `AF_UNIX` listener, creating parent directories if needed and enforcing `0600` mode.
 pub fn bind_unix_socket(path: impl AsRef<Path>) -> Result<UnixListener, std::io::Error> {
     let path = path.as_ref();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     if path.exists() {
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Runs a bounded-concurrency `AF_UNIX` RPC server loop until `shutdown_rx` signals `true`.
+pub async fn serve_unix_socket<F, Fut>(
+    listener: UnixListener,
+    max_concurrent: usize,
+    mut shutdown_rx: watch::Receiver<bool>,
+    handler: Arc<F>,
+) -> Result<(), std::io::Error>
+where
+    F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = IpcResponse> + Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted?;
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        // Bounded backpressure (DEC-031): shed overload cleanly rather than OOMing.
+                        if let Ok(req) = read_frame::<_, IpcRequest>(&mut stream).await {
+                            let resp = IpcResponse::err(
+                                req.id,
+                                req.request_id,
+                                "overloaded",
+                                "ipc server concurrency limit reached",
+                                true,
+                            );
+                            let _ = write_frame(&mut stream, &resp).await;
+                        }
+                        continue;
+                    }
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(req) = read_frame::<_, IpcRequest>(&mut stream).await {
+                        let resp = handler(req).await;
+                        let _ = write_frame(&mut stream, &resp).await;
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

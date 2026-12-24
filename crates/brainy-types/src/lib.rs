@@ -159,7 +159,7 @@ pub enum FallbackMode {
 }
 
 /// Supported v1 upstream provider capability profiles (`DEC-004`, `DEC-022`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     Openrouter,

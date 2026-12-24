@@ -1,0 +1,44 @@
+Bootstrap: docker
+From: rust:1.89-slim-bookworm
+Stage: build
+
+%files
+    Cargo.toml /build/Cargo.toml
+    Cargo.lock /build/Cargo.lock
+    rust-toolchain.toml /build/rust-toolchain.toml
+    crates /build/crates
+    migrations /build/migrations
+    config /build/config
+    xtask /build/xtask
+
+%post
+    apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config ca-certificates
+    cd /build && cargo build --release --workspace --exclude xtask
+
+Bootstrap: docker
+From: debian:bookworm-slim
+Stage: runtime
+
+%files from build
+    /build/target/release/brainy-init /usr/local/bin/brainy-init
+    /build/target/release/brainy-secrets /usr/local/bin/brainy-secrets
+    /build/target/release/brainy-ledger /usr/local/bin/brainy-ledger
+    /build/target/release/brainy-router /usr/local/bin/brainy-router
+    /build/target/release/brainy-notify /usr/local/bin/brainy-notify
+    /build/target/release/brainy-meter /usr/local/bin/brainy-meter
+    /build/target/release/brainy-gateway /usr/local/bin/brainy-gateway
+    /build/config/providers /etc/brainyrouter/providers
+
+%post
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates procps && rm -rf /var/lib/apt/lists/*
+    mkdir -p /var/lib/brainyrouter /run/brainyrouter
+
+%environment
+    export BRAINY_BIN_DIR=/usr/local/bin
+    export BRAINY_DATA_DIR=/var/lib/brainyrouter
+    export BRAINY_RUN_DIR=/run/brainyrouter
+    export BRAINY_PROVIDERS_DIR=/etc/brainyrouter/providers
+    export BRAINY_GATEWAY_BIND=0.0.0.0:8080
+
+%runscript
+    exec /usr/local/bin/brainy-init "$@"
