@@ -243,15 +243,36 @@
   2. **Tamper-Evident `BLAKE3` Hash Chain:** Store a 32-byte **`entry_hash`** on every `ledger_entries` row (`BLAKE3(prev_entry_hash || seq || request_id || account_id || entry_type || amount_nano || balance_after_nano || created_at)`), giving cryptographic tamper-evidence from transaction #1 and enabling future periodic Merkle/chain-root anchoring on-chain.
   3. **Generic Two-Way External Credit/Payout Interface:** Generalize external funding and settlement to `'topup_external'` / `'payout_external'` (with `source` in `meta_json`) backed by idempotent **`ledger.credit_external`** and **`ledger.debit_payout`** RPCs on `ledger-ctrl.sock` so Stripe, Razorpay, or a future `brainy-chain` module plug into the exact same contract (with chain signing keys isolated under `chain/*` in `brainy-secrets`).
 
+### DEC-034: Declarative Provider Profiles & Debuggable Router Architecture
+- **Status:** Accepted
+- **Decision:** Keep `brainy-router`'s core routing/fallback engine provider-agnostic and capture all platform-specific behavior in human- and agent-readable **two-layer declarative TOML configs** (`config/providers/<provider>.toml` git defaults + `/var/lib/brainyrouter/router_overrides.toml` runtime overrides) paired with 4 mandatory debuggability tools:
+  1. **Structured `RouteTrace` per `request_id`:** Logs every evaluated candidate slot/model and exact skip/select reason internally (never exposed to customers).
+  2. **Injected `Clock` Trait & Time-Travel Scenarios:** Pure state machine + `FakeClock` for millisecond deterministic replay of sliding-window `RPM`/`TPM`, `Retry-After` cooldowns, timezone `RPD` resets, and midnight price cutovers.
+  3. **Provider Quirks Corpus (`QUIRKS.md` + redacted fixtures):** Permanent institutional memory of real-world upstream edge cases (e.g., OpenRouter `200 OK` inline SSE errors, TokenHub `402xxx` codes).
+  4. **Zero-Side-Effect `router.explain` RPC / CLI:** Outputs resolved merged config + ordered candidate plan without sending live upstream traffic.
+
+### DEC-035: Effective-Dated Pricing SSOT & Temporal Rate-Card History
+- **Status:** Accepted
+- **Decision:** Prevent split-brain pricing between `brainy-router` and `brainy-ledger` using strict single-ownership + immutable SCD Type 2 rate cards:
+  - **Supply Catalog & Schedule SSOT (`brainy-router`):** Platform TOML + overrides own upstream model IDs, `RPM`/`TPM` caps, and **effective-dated supply prices** (`effective_from` UTC timestamps supporting scheduled future price changes). `brainy-router` keeps only active/upcoming schedules in RAM and never stores historical financial records.
+  - **Permanent History & Commercial Waterfall SSOT (`brainy-ledger`):** `brainy-router` atomically pushes schedule updates via `ledger.sync_supply_schedule` into append-only **`model_price_versions`** and **`reseller_markup_versions`** tables (`effective_from`, `effective_until`) in `ledger.db` (never overwritten). Every `ledger_entries` row and `usage_logs.db` row permanently stamps `price_version_id` and exact unit rates frozen at request start.
+  - **Zero-Conflict Midnight Cutovers:** In-flight requests crossing an `effective_from` boundary settle on their frozen start snapshot; new requests switch atomically across both `brainy-router` and `brainy-ledger` at the exact UTC timestamp, while `PriceChangeScheduled` alerts notify resellers ahead of time.
+
+### DEC-036: Model / SKU Retirement & Automatic Replacement Migration
+- **Status:** Accepted (Schema-Ready in v1, Full Workflow Planned for v1.5)
+- **Decision:** Treat **price changes on an existing SKU** (`DEC-035` effective-dated rate cards) separately from **SKU / model retirement & replacement** (e.g., retiring an old model/product SKU and automatically migrating downstream callers to a replacement SKU, regardless of whether price changed).
+- **Schema Readiness:** Include optional lifecycle columns on `models` and `products` (`lifecycle_status: active | deprecated | retired`, `replaced_by_id`, `retire_at`) so v1.5 can transparently route deprecated/retired SKUs to their replacement (stamping `X-Brainy-Migrated-From` + billing at the replacement SKU's active rate + notifying resellers) with zero breaking migration.
+
 ---
 
 ## Next Steps (Implementation Roadmap)
-1. **Scaffold Rust Cargo Workspace:** Initialize `Cargo.toml`, `brainy-types`, `brainy-ipc`, and SQLite WAL migration runner.
-2. **Build Core Engine (Unix Modules First):**
-   - Phase 1: `brainy-secrets` (`age` PQ) + `brainy-ledger` (single-writer sequencer, N-level tree, dual pricing & `%` markup cascade, TTL reservations, vouchers, `BLAKE3` hash-chained immutable ledger, transactional outbox).
-   - Phase 2: `brainy-router` (`UpstreamSlot` pools, capability profiles, proactive RPM/TPM windows, `Retry-After` circuit breakers, `strict`/`auto`/`no_fail` 3-mode fallback).
-   - Phase 3: `brainy-gateway` (OpenAI HTTPS/SSE proxy over `X25519MLKEM768`, disconnect cancel, white-label scrubber) + `brainy-meter` + `brainy-notify` + `brainy-init` + Containerfile/Apptainer definition.
-3. **Design & Build External Surfaces Independently:** Finalize `brainy-api` external REST/UI surface + Preact console + `brainy-sitegen` (referencing `llmtrainshunya/ai-community-portal-pages`).
+1. **Build Core Engine (Unix Modules First — Playbook 1):**
+   - Module #1: `brainy-secrets` (`age` PQ file-per-secret store over `AF_UNIX`, caller-scoped namespaces, `zeroize`).
+   - Module #2: `brainy-router` (declarative `config/providers/*.toml`, `Clock` trait, `RouteTrace`, `router.explain`, proactive RPM/TPM windows, `Retry-After` circuit breakers, `strict`/`auto`/`no_fail` 3-mode fallback, `QUIRKS.md`).
+   - Module #3: `brainy-ledger` (single-writer sequencer, N-level tree, effective-dated `model_price_versions` & `reseller_markup_versions`, TTL reservations, vouchers, `BLAKE3` hash-chained immutable ledger, transactional outbox).
+   - Module #4: `brainy-gateway` (OpenAI HTTPS/SSE proxy over `X25519MLKEM768`, disconnect cancel, white-label scrubber) + `brainy-meter` + `brainy-notify` + `brainy-init` + Containerfile/Apptainer definition.
+2. **Design & Build External Surfaces Independently:** Finalize `brainy-api` external REST/UI surface + Preact console + `brainy-sitegen` (referencing `llmtrainshunya/ai-community-portal-pages`).
+
 
 
 

@@ -289,33 +289,51 @@ CREATE TABLE virtual_keys (
 CREATE INDEX idx_vkeys_account ON virtual_keys(account_id);
 CREATE INDEX idx_vkeys_parent ON virtual_keys(parent_key_id);
 
--- Canonical Model Catalog + Base Upstream Prices (Root-managed, FX generalized per DEC-012)
+-- Canonical Model Catalog (Lifecycle & SKU Retirement ready per DEC-036; prices live in model_price_versions)
 CREATE TABLE models (
-    id                          TEXT PRIMARY KEY,          -- Canonical ID e.g. 'deepseek-v3.2', 'claude-sonnet-4'
-    display_name                TEXT NOT NULL,
+    id                  TEXT PRIMARY KEY,                  -- Canonical ID e.g. 'deepseek-v3.2', 'claude-sonnet-4'
+    display_name        TEXT NOT NULL,
+    lifecycle_status    TEXT NOT NULL CHECK (lifecycle_status IN ('active', 'deprecated', 'retired')) DEFAULT 'active',
+    replaced_by_id      TEXT REFERENCES models(id),        -- Auto-migration target SKU (DEC-036)
+    retire_at           INTEGER,                           -- Optional UTC ms when old SKU auto-migrates
+    capabilities_json   TEXT,                              -- { vision, tools, reasoning, max_context }
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    updated_at          INTEGER NOT NULL
+);
+
+-- Immutable Effective-Dated Supply Price Schedule (SCD Type 2, pushed from brainy-router per DEC-035)
+CREATE TABLE model_price_versions (
+    id                          TEXT PRIMARY KEY,          -- UUIDv7 price_version_id stamped on every request
+    model_id                    TEXT NOT NULL REFERENCES models(id),
+    provider_kind               TEXT NOT NULL,             -- 'openrouter' | 'tencent_tokenhub' | 'generic_openai'
+    is_primary_route            INTEGER NOT NULL DEFAULT 0,
     provider_currency           TEXT NOT NULL DEFAULT 'USD',
     seller_currency             TEXT NOT NULL DEFAULT 'USD',
     manual_fx_rate_micros       INTEGER NOT NULL DEFAULT 1000000, -- 1.000000 (manual FX per DEC-012)
-    base_input_nano_per_1m      INTEGER NOT NULL,
-    base_output_nano_per_1m     INTEGER NOT NULL,
-    cache_read_ratio_bps        INTEGER NOT NULL DEFAULT 1000,    -- 0.10x (basis points: 10000 = 1.0x)
+    base_input_nano_per_1m      INTEGER NOT NULL CHECK (base_input_nano_per_1m >= 0),
+    base_output_nano_per_1m     INTEGER NOT NULL CHECK (base_output_nano_per_1m >= 0),
+    cache_read_ratio_bps        INTEGER NOT NULL DEFAULT 1000,    -- 0.10x (10000 = 1.0x)
     cache_write_ratio_bps       INTEGER NOT NULL DEFAULT 12500,   -- 1.25x
     reasoning_output_ratio_bps  INTEGER NOT NULL DEFAULT 10000,   -- 1.00x
     context_tiers_json          TEXT,                      -- Optional [{ threshold_tokens, input_mult_bps, output_mult_bps }]
-    capabilities_json           TEXT,                      -- { vision, tools, reasoning, max_context }
-    enabled                     INTEGER NOT NULL DEFAULT 1,
-    updated_at                  INTEGER NOT NULL
+    effective_from              INTEGER NOT NULL,          -- UTC epoch ms (supports scheduled future cutovers!)
+    effective_until             INTEGER,                   -- NULL = open-ended; set when superseded
+    created_at                  INTEGER NOT NULL
 );
+CREATE INDEX idx_price_ver_lookup ON model_price_versions(model_id, provider_kind, effective_from);
 
--- Per-Reseller Markup Rules (enforces >= 0% non-negative margin per DEC-011)
-CREATE TABLE reseller_markups (
+-- Immutable Effective-Dated Per-Reseller Markup Versions (enforces >= 0% margin per DEC-011, DEC-035)
+CREATE TABLE reseller_markup_versions (
+    id                  TEXT PRIMARY KEY,                  -- UUIDv7 markup_version_id
     account_id          TEXT NOT NULL REFERENCES accounts(id),
     model_id            TEXT NOT NULL,                     -- Specific model_id OR '*' default fallback
     input_markup_bps    INTEGER NOT NULL CHECK (input_markup_bps >= 0),   -- e.g. 2000 = +20.00%
     output_markup_bps   INTEGER NOT NULL CHECK (output_markup_bps >= 0),
-    updated_at          INTEGER NOT NULL,
-    PRIMARY KEY (account_id, model_id)
+    effective_from      INTEGER NOT NULL,
+    effective_until     INTEGER,                           -- NULL = active/open-ended
+    created_at          INTEGER NOT NULL
 );
+CREATE INDEX idx_markup_ver_lookup ON reseller_markup_versions(account_id, model_id, effective_from);
 
 -- Model Aliases (Root default; reseller only if accounts.can_alias_models = 1)
 CREATE TABLE model_aliases (

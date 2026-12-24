@@ -39,6 +39,9 @@
 | `DEC-031` | Bounded channels everywhere (`503` + `Retry-After`) + DNS-level SSRF protection on webhooks/custom upstreams | Accepted |
 | `DEC-032` | Dedicated `brainy-secrets` (`age`/`rage` PQ file store, zero DB secrets, `zeroize`) + `rustls`/`aws-lc-rs` `X25519MLKEM768` + `Argon2id`/`BLAKE3` | Accepted |
 | `DEC-033` | Blockchain/module extensibility: open outbox topics, `ledger.stream_entries` cursor, 32-byte `BLAKE3` `entry_hash` chain, generic `topup_external`/`payout_external` | Accepted |
+| `DEC-034` | Router debuggability: declarative two-layer provider TOML profiles, per-request `RouteTrace`, virtual `Clock` replay scenarios, `QUIRKS.md`, `router.explain` | Accepted |
+| `DEC-035` | Effective-dated pricing SSOT: `brainy-router` TOML schedule (`effective_from`) -> one-way push to immutable `model_price_versions` / `reseller_markup_versions` in `ledger.db` | Accepted |
+| `DEC-036` | Model/SKU retirement & automatic replacement migration (`lifecycle_status`, `replaced_by_id`, `retire_at` schema-ready in v1; auto-migration workflow in v1.5) | Accepted (v1.5) |
 
 ---
 

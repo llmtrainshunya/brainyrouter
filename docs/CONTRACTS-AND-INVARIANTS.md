@@ -45,15 +45,17 @@
 - **INV-L5 (Tree Safety):** Arbitrary N-level recursion with strict cycle rejection and defensive depth ceiling `<= 64`; `float_arithmetic = "deny"` crate-wide.
 - **INV-L6 (Crash Recovery):** Unsettled `reservations` expire after TTL via compensating `reservation_expired` entries.
 - **INV-L7 (Read Isolation):** Read-only queries (`stream_entries`, catalog reads) use concurrent SQLite WAL readers—never blocking the single-writer sequencer.
+- **INV-L8 (Effective-Dated Pricing History):** `model_price_versions` and `reseller_markup_versions` are append-only (`effective_from`, `effective_until`); every `ledger_entries` & usage log row stamps `price_version_id` frozen at request start (`DEC-035`).
 
 ---
 
 ## 5. `brainy-router` (Layer 2 — Pools, Capacity & 3-Mode Fallback)
 - **PRE:** `router.select_route` supplies `mapping_mode`, `requested_model`, `fallback_mode`, `max_allowed_buy_price_nano`, `excluded_slot_ids`, and `key_tag_hash`.
-- **POST:** Returns a healthy `RouteDecision` with decrypted auth header (fetched via `secrets-rt.sock` `upstream/*`), capability-profile-compliant `user`/`session_id`/`prompt_cache_key` ($\le 256$ chars), and `route_buy_price`, OR `RouteReject`. `router.report_outcome` updates sliding-window RPM/TPM/spend trackers and `Retry-After` (+ jitter) circuit breakers.
+- **POST:** Returns a healthy `RouteDecision` with decrypted auth header (fetched via `secrets-rt.sock` `upstream/*`), capability-profile-compliant `user`/`session_id`/`prompt_cache_key` ($\le 256$ chars), `price_version_id`, and `route_buy_price`, OR `RouteReject`, and emits a structured internal `RouteTrace`. `router.report_outcome` updates sliding-window RPM/TPM/spend trackers and `Retry-After` (+ jitter) circuit breakers.
 - **INV-R1 (`1:1` Strict Pinning):** `dedicated_1_to_1` keys NEVER fail over to another `UpstreamSlot`.
 - **INV-R2 (3-Mode Fallback Semantics):** `strict` = 0 fallbacks; `auto` = fallback only while serving price `<= ceiling` and margin-safe; `no_fail` = exhausts healthy pool/platform/approved-model fallbacks and flags `is_fallback = true` + `served_model`.
 - **INV-R3 (Secret Isolation):** `brainy-router` stores only `secret_ref` in its config—never writes raw upstream keys to disk or logs.
+- **INV-R4 (Declarative SSOT & Debuggability):** Provider rules & supply schedules live in two-layer TOML (`config/providers/*.toml` + runtime overrides), pushed one-way to `brainy-ledger`; time-dependent logic uses injected `Clock`, and `router.explain` performs zero-side-effect dry-run resolution (`DEC-034`, `DEC-035`).
 
 ---
 
