@@ -8,28 +8,28 @@
 |---|---|---|
 | `DEC-001` | Clean-room repo; `one-api` & `new-api` strictly read-only domain references | Accepted |
 | `DEC-002` | Aggregator-of-aggregators supply (OpenRouter + Tencent TokenHub Intl in v1); logical `UpstreamSlot` + white-label scrubbing | Accepted |
-| `DEC-003` | Recursive N-level key tree (guard `64`); Dedicated `1:1` vs. Pooled `1:Many` + proactive capacity + 3-mode per-key fallback (`strict`/`auto`/`no_fail`) | Accepted |
+| `DEC-003` | Recursive N-level tree (guard `64`); `1:1` vs `1:Many`; per-`(key, sku)` limits; end-user-only 3-mode runtime fallback (`strict`/`auto` in+out ceiling/`no_fail`) | Accepted |
 | `DEC-004` | Shared-key (`1:Many`) isolation via Provider Capability Profiles injecting namespaced `user`, `session_id`, `prompt_cache_key` ($\le 256$ chars) | Accepted |
-| `DEC-005` | Stateful APIs sold exclusively as separate Dedicated `1:1` Product SKU (`1:Many` child keys blocked) | Accepted |
+| `DEC-005` | Unified SKU access modes (`pooled_1_to_many` vs `dedicated_1_to_1`); stateful APIs allowed only on `1:1` SKUs (merges `products` into `skus`) | Accepted |
 | `DEC-006` | v1 OpenAI-compatible passthrough only (modular protocol translation in v2); unbuffered SSE, keepalives, empty-stream waiver | Accepted |
-| `DEC-007` | Mid-stream disconnect: default cancel-upstream + bill partial tokens; opt-in resumable stream in v1.5 | Accepted |
+| `DEC-007` | Mid-stream disconnect: cancel upstream + bill whatever tokens upstream reports/bills (local streamed-token fallback if omitted); resumable in v1.5 | Accepted |
 | `DEC-008` | Mandatory independent two-sided metering (Upstream raw cost vs. Downstream multi-hop revenue) | Accepted |
 | `DEC-009` | Strictly prepaid waterfall in-platform; 1-request grace overdraft bounded by `max_concurrency` + atomic input reserve | Accepted |
 | `DEC-010` | Unified $O(1)$ pre-flight gate: ancestor `status` enum + spendable balance + per-key RPM/TPM/concurrency/child limits | Accepted |
-| `DEC-011` | Dual price table (`buy_price` vs `sell_price`, $\ge 0\%$ markup); upstream updates cascade + email resellers; in-flight price freeze | Accepted |
+| `DEC-011` | Dual price table (`buy` vs `base_sell` on SKU + SKU-wise reseller $\ge 0\%$ markups); reseller `auto_add_new_skus` & default markup option | Accepted |
 | `DEC-012` | Fixed-point `i64` USD nano-dollars ($10^{-9}$ USD); generalized `provider_currency`/`seller_currency` + manual FX override | Accepted |
 | `DEC-013` | Backend: Rust + minimal `tokio` (`rt-multi-thread`,`net`,`time`,`sync`) + `hyper`/`axum-core` + `rustls` + raw `rusqlite` | Accepted |
 | `DEC-014` | Single-writer in-memory sequencer + immutable ledger + dual SQLite WAL (`ledger.db`, `usage_logs.db`); zero mandatory Redis/Postgres | Accepted |
 | `DEC-015` | Frontend: Preact + TypeScript + Tailwind CSS embedded as minimal static assets | Accepted |
 | `DEC-016` | Dual-recipient low-balance alerts (User low -> User + Parent Reseller; Reseller -> Reseller; UpstreamSlot -> Root) | Accepted |
-| `DEC-017` | Prepaid vouchers / redemption codes in v1; reseller-minted vouchers escrow funds at mint time | Accepted |
+| `DEC-017` | Prepaid vouchers / redemption codes in v1 (wallet debit/credit & reseller store voucher mechanics pending dedicated Ledger deep-dive) | Accepted |
 | `DEC-018` | Stripe in v1 for self-serve top-ups; Razorpay/Creem/etc. deferred to v1.5/v2 | Accepted |
-| `DEC-019` | Model aliasing Root-only by default (+ per-reseller opt-in); Upstream balance polling Root-only; Auto price sync in v1.5 | Accepted |
+| `DEC-019` | Per-level SKU appearance names in schema, Admin-gated per reseller (`can_alias_models`; parent name carries forward when off); Upstream balance Root-only | Accepted |
 | `DEC-020` | Per-reseller white-label static website generator (`brainy-sitegen`) as separate v1 module | Accepted |
 | `DEC-021` | Full feature & modality phasing in `features.md` (v1: text + multimodal chat + embeddings; v2: images/audio/rerank/realtime) | Accepted |
 | `DEC-022` | Google Gemini Direct API (multi-project, >200k context cliff, Vertex AI) deferred to v2 | Accepted |
-| `DEC-023` | Unix-philosophy dual-mode modules over Linux `AF_UNIX` (`/run/brainyrouter/*.sock`); `brainy-router` owns upstream pools/refs | Accepted |
-| `DEC-024` | Dedicated stateless `brainy-api` module over IPC (decoupled from `brainy-gateway` Data Plane; external REST surface deferred) | Accepted |
+| `DEC-023` | Unix-philosophy dual-mode modules over Linux `AF_UNIX` IPC (`/run/brainyrouter/*.sock`); `brainy-router` owns platforms, upstream keys & SKU routes | Accepted |
+| `DEC-024` | Dedicated stateless `brainy-api` module over IPC (decoupled from `brainy-gateway` Data Plane; external REST surface mapped in `docs/UI-API-MAP.md`) | Accepted |
 | `DEC-025` | First-class TTL-bounded `Reservation` crash recovery (`reserved -> settled\|refunded\|expired`) | Accepted |
 | `DEC-026` | Transactional SQLite outbox (`outbox_events` + `outbox_cursors`) for lossless async `meter`/`notify` restarts | Accepted |
 | `DEC-027` | Online SQLite WAL backups (`VACUUM INTO` / Litestream-ready) + periodic ledger conservation verifier | Accepted |
@@ -40,10 +40,11 @@
 | `DEC-032` | Dedicated `brainy-secrets` (`age`/`rage` PQ file store, zero DB secrets, `zeroize`) + `rustls`/`aws-lc-rs` `X25519MLKEM768` + `Argon2id`/`BLAKE3` | Accepted |
 | `DEC-033` | Blockchain/module extensibility: open outbox topics, `ledger.stream_entries` cursor, 32-byte `BLAKE3` `entry_hash` chain, generic `topup_external`/`payout_external` | Accepted |
 | `DEC-034` | Router debuggability: declarative two-layer provider TOML profiles, per-request `RouteTrace`, virtual `Clock` replay scenarios, `QUIRKS.md`, `router.explain` | Accepted |
-| `DEC-035` | Effective-dated pricing SSOT: `brainy-router` TOML schedule (`effective_from`) -> one-way push to immutable `model_price_versions` / `reseller_markup_versions` in `ledger.db` | Accepted |
-| `DEC-036` | Model/SKU retirement & automatic replacement migration (`lifecycle_status`, `replaced_by_id`, `retire_at` schema-ready in v1; auto-migration workflow in v1.5) | Accepted (v1.5) |
+| `DEC-035` | Immutable SKU pricing (`buy` + `base_sell`); price changes create a new SKU (`DEC-036`) while preserving legacy `model_price_versions` compat | Accepted (Revised) |
+| `DEC-036` | Unified SKU price-change & retirement cutover (`deprecated` + `replaced_by_sku_id` + `retire_at`): auto-carries reseller markups, notifies resellers & users | Accepted (v1 Core) |
 | `DEC-037` | UI: M3 + clean 2-col layout, self-hosted `Plus Jakarta Sans` + `JetBrains Mono` (zero Google/external CDN, China-safe), mandatory v1 `i18n` (`en`/`zh-CN`/`zh-TW`/`ja`) | Accepted |
 | `DEC-038` | 3-tier white-label SMTP (Admin / Generic No-Reply / Custom Reseller in `brainy-secrets`), `reseller_profiles` table, Astro/Cloudflare/n8n tenant hooks | Accepted |
+| `DEC-039` | Live Admin/Reseller CRUD over `router-ctrl.sock` & `ledger-ctrl.sock` for Platforms, Upstream Keys, SKUs, per-`(key, sku)` limits & Reseller Catalog (`UI-API-MAP.md`) | Accepted |
 
 ---
 

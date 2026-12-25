@@ -1,9 +1,11 @@
-use brainy_ipc::messages::{PreflightRequest, RouteDecision};
+use brainy_ipc::messages::{PreflightRequest, RouteDecision, RouterSkuDto};
 use brainy_ipc::{
     FramingError, IPC_PROTOCOL_VERSION, IpcClient, IpcRequest, IpcResponse, MAX_FRAME_BYTES,
     RetryPolicy, bind_unix_socket, read_frame, write_frame,
 };
-use brainy_types::{EndpointKind, NanoUsd, ProviderKind, RequestId};
+use brainy_types::{
+    EndpointKind, MappingMode, NanoUsd, ProviderKind, RequestId, SkuLifecycleStatus,
+};
 use serde_json::json;
 
 #[test]
@@ -39,6 +41,25 @@ fn golden_route_decision_roundtrip_and_unknown_field_tolerance() {
         .unwrap()
         .insert("future_routing_hint".to_string(), json!({"score": 99}));
     let parsed_forward: RouteDecision = serde_json::from_value(val).unwrap();
+    assert_eq!(parsed, parsed_forward);
+}
+
+#[test]
+fn golden_router_sku_roundtrip_and_unknown_field_tolerance() {
+    let raw = include_str!("fixtures/ipc_v1/upsert_router_sku.json");
+    let parsed: RouterSkuDto = serde_json::from_str(raw).unwrap();
+    assert_eq!(parsed.sku_id, "101");
+    assert_eq!(parsed.access_mode, MappingMode::Pooled1ToMany);
+    assert_eq!(parsed.lifecycle_status, SkuLifecycleStatus::Active);
+    assert_eq!(parsed.provider_currency, "USD");
+    assert_eq!(parsed.key_bindings.len(), 1);
+    assert!(parsed.key_bindings[0].enabled);
+
+    let mut val: serde_json::Value = serde_json::from_str(raw).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .insert("future_sku_meta".to_string(), json!({"promo": true}));
+    let parsed_forward: RouterSkuDto = serde_json::from_value(val).unwrap();
     assert_eq!(parsed, parsed_forward);
 }
 

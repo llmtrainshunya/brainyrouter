@@ -6,6 +6,7 @@
 
 #![deny(clippy::float_arithmetic)]
 
+pub mod catalog;
 pub mod db;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -14,11 +15,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brainy_ipc::messages::{
-    AncestorPriceHop, BalanceQueryRequest, BalanceQueryResponse, CreditExternalRequest,
-    ExternalLedgerOpResponse, HopCharge, LedgerEntryRecord, OutboxAckRequest, OutboxEventRecord,
-    OutboxPullRequest, OutboxPullResponse, PreflightPermit, PreflightRequest, RefundRequest,
-    SettleReceipt, SettleRequest, StreamEntriesRequest, StreamEntriesResponse, SupplyPriceEntry,
-    SyncSupplyScheduleRequest, SyncSupplyScheduleResponse,
+    AncestorPriceHop, BalanceQueryRequest, BalanceQueryResponse, CreateAccountRequest,
+    CreateVirtualKeyRequest, CreateVirtualKeyResponse, CreditExternalRequest, DeprecateSkuRequest,
+    DeprecateSkuResponse, ExternalLedgerOpResponse, GetResellerSettingsRequest, HopCharge,
+    LedgerEntryRecord, LedgerSkuRecord, ListLedgerSkusResponse, ListResellerCatalogRequest,
+    ListResellerCatalogResponse, OutboxAckRequest, OutboxEventRecord, OutboxPullRequest,
+    OutboxPullResponse, PreflightPermit, PreflightRequest, RefundRequest, ResellerCatalogItemDto,
+    ResellerCatalogSettingsDto, SetAccountStatusRequest, SetCanAliasModelsRequest,
+    SetVirtualKeyStatusRequest, SettleReceipt, SettleRequest, StreamEntriesRequest,
+    StreamEntriesResponse, SupplyPriceEntry, SyncSupplyScheduleRequest, SyncSupplyScheduleResponse,
+    UpdateResellerSettingsRequest, UpsertLedgerSkuRequest, UpsertResellerSkuRequest,
 };
 use brainy_ipc::{IpcRequest, IpcResponse};
 use brainy_types::{
@@ -31,6 +37,7 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::catalog::SkuPreflightLookup;
 use crate::db::{
     DbError, append_ledger_entry, from_hex, open_reader, open_writer, to_hex,
     verify_ledger_integrity,
@@ -118,13 +125,13 @@ pub struct NewVirtualKey {
 }
 
 #[derive(Debug, Clone)]
-struct AccountRow {
-    id: String,
-    parent_id: Option<String>,
-    role: String,
-    status: NodeStatus,
-    balance_nano: i64,
-    reserved_nano: i64,
+pub(crate) struct AccountRow {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub status: NodeStatus,
+    pub balance_nano: i64,
+    pub reserved_nano: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,15 +350,16 @@ impl LedgerEngine {
 
         self.writer.execute(
             "INSERT INTO virtual_keys
-             (id, account_id, parent_key_id, product_id, key_prefix, key_hash, name, status, fallback_mode,
+             (id, account_id, parent_key_id, product_id, access_mode, key_prefix, key_hash, name, status, fallback_mode,
               pinned_slot_id, credit_limit_nano, used_credit_nano, max_child_keys, rpm_limit, tpm_limit,
               max_concurrency, max_tokens_cap, allowed_models_json, allowed_ips_json, expires_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20)",
             params![
                 k.id,
                 k.account_id,
                 k.parent_key_id,
                 k.product_id,
+                mapping_mode,
                 key_prefix,
                 key_hash.as_slice(),
                 k.name,
@@ -370,6 +378,136 @@ impl LedgerEngine {
             ],
         )?;
         Ok(key_hash)
+    }
+
+    /// Creates a virtual key from the live control-plane CRUD request (`DEC-003`, `DEC-005`, `DEC-039`).
+    /// Enforces that `fallback_mode` selection is only for end-users (`role = 'user'`).
+    pub fn create_virtual_key_v2(
+        &mut self,
+        req: &CreateVirtualKeyRequest,
+    ) -> Result<CreateVirtualKeyResponse, LedgerError> {
+        let role: String = self
+            .writer
+            .query_row(
+                "SELECT role FROM accounts WHERE id = ?1",
+                params![req.account_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| LedgerError::NotFound(format!("account {}", req.account_id)))?;
+
+        if role != "user" && req.fallback_mode != FallbackMode::Strict {
+            return Err(LedgerError::Conflict(
+                "fallback_mode (auto/no_fail) may only be configured on end-user (role=user) API keys"
+                    .into(),
+            ));
+        }
+
+        if req.access_mode == MappingMode::Dedicated1To1
+            && req
+                .pinned_slot_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(LedgerError::InvalidArgument(
+                "dedicated_1_to_1 virtual key requires pinned_slot_id".into(),
+            ));
+        }
+
+        let product_id = req.product_id.clone().unwrap_or_else(|| {
+            match req.access_mode {
+                MappingMode::Pooled1ToMany => "sku_pooled_1_to_many",
+                MappingMode::Dedicated1To1 => "sku_dedicated_1_to_1",
+            }
+            .to_string()
+        });
+        let key_prefix: String = req.raw_key.chars().take(10).collect();
+
+        let _ = self.create_virtual_key(NewVirtualKey {
+            id: req.id.clone(),
+            account_id: req.account_id.clone(),
+            parent_key_id: req.parent_key_id.clone(),
+            product_id,
+            raw_key: req.raw_key.clone(),
+            name: req.name.clone(),
+            fallback_mode: req.fallback_mode,
+            pinned_slot_id: req.pinned_slot_id.clone(),
+            credit_limit_nano: req.credit_limit_nano,
+            max_child_keys: req.max_child_keys,
+            rpm_limit: req.rpm_limit,
+            tpm_limit: req.tpm_limit,
+            max_concurrency: req.max_concurrency,
+            max_tokens_cap: req.max_tokens_cap,
+            allowed_models: req.allowed_models.clone(),
+            allowed_ips: req.allowed_ips.clone(),
+            expires_at_ms: req.expires_at_ms,
+        })?;
+
+        Ok(CreateVirtualKeyResponse {
+            id: req.id.clone(),
+            key_prefix,
+            access_mode: req.access_mode,
+            fallback_mode: req.fallback_mode,
+        })
+    }
+
+    pub fn upsert_sku(
+        &mut self,
+        req: &UpsertLedgerSkuRequest,
+    ) -> Result<LedgerSkuRecord, LedgerError> {
+        let now = self.clock.now_ms();
+        catalog::upsert_sku(&mut self.writer, req, now)
+    }
+
+    pub fn deprecate_sku(
+        &mut self,
+        req: &DeprecateSkuRequest,
+    ) -> Result<DeprecateSkuResponse, LedgerError> {
+        let now = self.clock.now_ms();
+        catalog::deprecate_and_replace_sku(&mut self.writer, req, now)
+    }
+
+    pub fn list_skus(&self) -> Result<Vec<LedgerSkuRecord>, LedgerError> {
+        catalog::list_skus(&self.writer)
+    }
+
+    pub fn get_reseller_settings(
+        &self,
+        account_id: &str,
+    ) -> Result<ResellerCatalogSettingsDto, LedgerError> {
+        catalog::get_reseller_settings(&self.writer, account_id)
+    }
+
+    pub fn update_reseller_settings(
+        &mut self,
+        req: &UpdateResellerSettingsRequest,
+    ) -> Result<ResellerCatalogSettingsDto, LedgerError> {
+        let now = self.clock.now_ms();
+        catalog::update_reseller_settings(&mut self.writer, req, now)
+    }
+
+    pub fn set_can_alias_models(
+        &mut self,
+        account_id: &str,
+        can_alias_models: bool,
+    ) -> Result<(), LedgerError> {
+        let now = self.clock.now_ms();
+        catalog::set_can_alias_models(&mut self.writer, account_id, can_alias_models, now)
+    }
+
+    pub fn upsert_reseller_sku(
+        &mut self,
+        req: &UpsertResellerSkuRequest,
+    ) -> Result<ResellerCatalogItemDto, LedgerError> {
+        let now = self.clock.now_ms();
+        catalog::upsert_reseller_sku(&mut self.writer, req, now)
+    }
+
+    pub fn list_reseller_catalog(
+        &self,
+        account_id: &str,
+    ) -> Result<ListResellerCatalogResponse, LedgerError> {
+        catalog::list_reseller_catalog(&self.writer, account_id)
     }
 
     pub fn set_virtual_key_status(
@@ -907,7 +1045,7 @@ impl LedgerEngine {
                         vk.credit_limit_nano, vk.used_credit_nano, vk.rpm_limit, vk.tpm_limit,
                         vk.max_concurrency, vk.max_tokens_cap, vk.allowed_models_json,
                         vk.allowed_ips_json, vk.expires_at,
-                        p.mapping_mode, p.allows_stateful, p.default_pool_id
+                        COALESCE(vk.access_mode, p.mapping_mode), p.allows_stateful, p.default_pool_id
                  FROM virtual_keys vk
                  JOIN products p ON p.id = vk.product_id
                  WHERE vk.key_hash = ?1",
@@ -978,17 +1116,11 @@ impl LedgerEngine {
             return Ok(reject_permit(403, "stateful_not_allowed", None));
         }
 
-        // 3. IP & Model allowlists.
+        // 3. IP allowlist.
         if let Some(ips_str) = allowed_ips_json {
             let ips: Vec<String> = serde_json::from_str(&ips_str)?;
             if !ips.is_empty() && !ips.iter().any(|ip| ip == &req.client_ip) {
                 return Ok(reject_permit(403, "ip_not_allowed", None));
-            }
-        }
-        if let Some(models_str) = allowed_models_json {
-            let models: Vec<String> = serde_json::from_str(&models_str)?;
-            if !models.is_empty() && !models.iter().any(|m| m == &req.requested_model) {
-                return Ok(reject_permit(403, "model_not_allowed", None));
             }
         }
 
@@ -1000,68 +1132,125 @@ impl LedgerEngine {
             }
         }
 
-        // 5. Resolve active effective-dated primary supply price at `now` (DEC-035).
-        let active_price = self
-            .writer
-            .query_row(
-                "SELECT id, base_input_nano_per_1m, base_output_nano_per_1m,
-                        cache_read_ratio_bps, cache_write_ratio_bps, reasoning_output_ratio_bps
-                 FROM model_price_versions
-                 WHERE model_id = ?1
-                   AND effective_from <= ?2
-                   AND (effective_until IS NULL OR effective_until > ?2)
-                 ORDER BY is_primary_route DESC, effective_from DESC
-                 LIMIT 1",
-                params![req.requested_model, now],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, i64>(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((
+        // 5. Resolve first-class SKU (per-level appearance name + retire_at cutover), falling back to legacy model_price_versions.
+        let (
             price_version_id,
             base_in,
             base_out,
             cache_read_bps,
             cache_write_bps,
             reasoning_out_bps,
-        )) = active_price
-        else {
-            return Ok(reject_permit(404, "model_not_available", None));
+            hop_prices,
+            resolved_sku_id,
+            migrated_from_sku_id,
+            served_appearance_name,
+            original_sku_id,
+        ) = match catalog::resolve_sku_for_preflight(
+            &self.writer,
+            &chain,
+            &req.requested_model,
+            now,
+        )? {
+            SkuPreflightLookup::RetiredNoReplacement => {
+                return Ok(reject_permit(410, "sku_retired", None));
+            }
+            SkuPreflightLookup::DisabledBySeller => {
+                return Ok(reject_permit(403, "sku_not_enabled", None));
+            }
+            SkuPreflightLookup::Resolved(sku_pf) => {
+                if sku_pf.access_mode != mapping_mode {
+                    return Ok(reject_permit(403, "sku_access_mode_mismatch", None));
+                }
+                if req.endpoint_kind == EndpointKind::Stateful && !sku_pf.allows_stateful {
+                    return Ok(reject_permit(403, "stateful_not_allowed", None));
+                }
+                let pvid = format!("sku:{}", sku_pf.sku_id);
+                (
+                    pvid,
+                    sku_pf.buy_input_nano_per_1m.raw(),
+                    sku_pf.buy_output_nano_per_1m.raw(),
+                    i64::from(sku_pf.cache_read_ratio_bps),
+                    i64::from(sku_pf.cache_write_ratio_bps),
+                    i64::from(sku_pf.reasoning_output_ratio_bps),
+                    sku_pf.hop_prices,
+                    Some(sku_pf.sku_id),
+                    sku_pf.migrated_from_sku_id,
+                    Some(sku_pf.served_appearance_name),
+                    Some(sku_pf.original_sku_id),
+                )
+            }
+            SkuPreflightLookup::NotFound => {
+                let active_price = self
+                    .writer
+                    .query_row(
+                        "SELECT id, base_input_nano_per_1m, base_output_nano_per_1m,
+                                cache_read_ratio_bps, cache_write_ratio_bps, reasoning_output_ratio_bps
+                         FROM model_price_versions
+                         WHERE model_id = ?1
+                           AND effective_from <= ?2
+                           AND (effective_until IS NULL OR effective_until > ?2)
+                         ORDER BY is_primary_route DESC, effective_from DESC
+                         LIMIT 1",
+                        params![req.requested_model, now],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4)?,
+                                r.get::<_, i64>(5)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+
+                let Some((pvid, b_in, b_out, cr_bps, cw_bps, ro_bps)) = active_price else {
+                    return Ok(reject_permit(404, "model_not_available", None));
+                };
+
+                let mut hops: Vec<AncestorPriceHop> = Vec::with_capacity(chain.len());
+                let mut cur_in = NanoUsd::new(b_in);
+                let mut cur_out = NanoUsd::new(b_out);
+                for acc in &chain {
+                    let (in_bps, out_bps) = if acc.role == "user" {
+                        (0_u32, 0_u32)
+                    } else {
+                        lookup_active_markup(&self.writer, &acc.id, &req.requested_model, now)?
+                    };
+                    let sell_in = cur_in.apply_markup_bps(in_bps)?;
+                    let sell_out = cur_out.apply_markup_bps(out_bps)?;
+                    hops.push(AncestorPriceHop {
+                        account_id: acc.id.clone(),
+                        buy_input_nano_per_1m: cur_in,
+                        buy_output_nano_per_1m: cur_out,
+                        sell_input_nano_per_1m: sell_in,
+                        sell_output_nano_per_1m: sell_out,
+                        input_markup_bps: in_bps,
+                        output_markup_bps: out_bps,
+                    });
+                    cur_in = sell_in;
+                    cur_out = sell_out;
+                }
+                (
+                    pvid, b_in, b_out, cr_bps, cw_bps, ro_bps, hops, None, None, None, None,
+                )
+            }
         };
 
-        // 6. Compute cascading N-level hop buy/sell rates at `now`.
-        let mut hop_prices: Vec<AncestorPriceHop> = Vec::with_capacity(chain.len());
-        let mut cur_in = NanoUsd::new(base_in);
-        let mut cur_out = NanoUsd::new(base_out);
-
-        for acc in &chain {
-            let (in_bps, out_bps) = if acc.role == "user" {
-                (0_u32, 0_u32)
-            } else {
-                lookup_active_markup(&self.writer, &acc.id, &req.requested_model, now)?
-            };
-            let sell_in = cur_in.apply_markup_bps(in_bps)?;
-            let sell_out = cur_out.apply_markup_bps(out_bps)?;
-            hop_prices.push(AncestorPriceHop {
-                account_id: acc.id.clone(),
-                buy_input_nano_per_1m: cur_in,
-                buy_output_nano_per_1m: cur_out,
-                sell_input_nano_per_1m: sell_in,
-                sell_output_nano_per_1m: sell_out,
-                input_markup_bps: in_bps,
-                output_markup_bps: out_bps,
-            });
-            cur_in = sell_in;
-            cur_out = sell_out;
+        // 6. Model / SKU allowlist (allows original SKU/appearance name OR cutover replacement SKU ID).
+        if let Some(models_str) = allowed_models_json {
+            let models: Vec<String> = serde_json::from_str(&models_str)?;
+            if !models.is_empty() {
+                let allowed = models.iter().any(|m| {
+                    m == &req.requested_model
+                        || original_sku_id.as_deref().is_some_and(|orig| m == orig)
+                        || resolved_sku_id.as_deref().is_some_and(|res| m == res)
+                });
+                if !allowed {
+                    return Ok(reject_permit(403, "model_not_allowed", None));
+                }
+            }
         }
 
         // 7. Per-key RPM / TPM / concurrency checks (in-memory sliding window).
@@ -1186,8 +1375,12 @@ impl LedgerEngine {
             routing_pool_id: default_pool_id,
             fallback_mode,
             primary_buy_price_ceiling_nano: NanoUsd::new(base_in),
+            primary_buy_output_price_ceiling_nano: Some(NanoUsd::new(base_out)),
             primary_sell_price_ceiling_nano: primary_sell_ceiling,
             price_version_id: Some(price_version_id),
+            resolved_sku_id,
+            migrated_from_sku_id,
+            served_appearance_name,
             max_tokens_cap: max_tokens_cap.and_then(|v| u64::try_from(v).ok()),
             reserved_nano: NanoUsd::new(leaf_hold),
             reservation_ttl_sec: u64::try_from(DEFAULT_RESERVATION_TTL_MS / 1000).unwrap_or(120),
@@ -1244,15 +1437,29 @@ impl LedgerEngine {
             }
         }
 
-        // Recompute effective per-hop prices if no_fail jumped to a different-priced fallback route.
+        // Recompute effective per-hop prices if no_fail jumped to a different-priced fallback SKU.
+        // Root sells at the fallback SKU's base_sell (when provided, else buy), and every reseller
+        // keeps their original SKU's frozen `%` margin without needing to see/configure the fallback SKU.
         let effective_hops: Vec<AncestorPriceHop> =
             if req.is_fallback && snapshot.fallback_mode == FallbackMode::NoFail {
                 let mut cur_in = req.route_buy_input_nano_per_1m;
                 let mut cur_out = req.route_buy_output_nano_per_1m;
                 let mut rebuilt = Vec::with_capacity(snapshot.ancestor_chain.len());
-                for hop in &snapshot.ancestor_chain {
-                    let sell_in = cur_in.apply_markup_bps(hop.input_markup_bps)?;
-                    let sell_out = cur_out.apply_markup_bps(hop.output_markup_bps)?;
+                for (hop_idx, hop) in snapshot.ancestor_chain.iter().enumerate() {
+                    let (sell_in, sell_out) = if hop_idx == 0
+                        && (req.route_base_sell_input_nano_per_1m.is_some()
+                            || req.route_base_sell_output_nano_per_1m.is_some())
+                    {
+                        (
+                            req.route_base_sell_input_nano_per_1m.unwrap_or(cur_in),
+                            req.route_base_sell_output_nano_per_1m.unwrap_or(cur_out),
+                        )
+                    } else {
+                        (
+                            cur_in.apply_markup_bps(hop.input_markup_bps)?,
+                            cur_out.apply_markup_bps(hop.output_markup_bps)?,
+                        )
+                    };
                     rebuilt.push(AncestorPriceHop {
                         account_id: hop.account_id.clone(),
                         buy_input_nano_per_1m: cur_in,
@@ -1719,6 +1926,42 @@ enum SequencerCmd {
         req: SyncSupplyScheduleRequest,
         reply: oneshot::Sender<Result<SyncSupplyScheduleResponse, LedgerError>>,
     },
+    UpsertSku {
+        req: UpsertLedgerSkuRequest,
+        reply: oneshot::Sender<Result<LedgerSkuRecord, LedgerError>>,
+    },
+    DeprecateSku {
+        req: DeprecateSkuRequest,
+        reply: oneshot::Sender<Result<DeprecateSkuResponse, LedgerError>>,
+    },
+    UpdateResellerSettings {
+        req: UpdateResellerSettingsRequest,
+        reply: oneshot::Sender<Result<ResellerCatalogSettingsDto, LedgerError>>,
+    },
+    UpsertResellerSku {
+        req: UpsertResellerSkuRequest,
+        reply: oneshot::Sender<Result<ResellerCatalogItemDto, LedgerError>>,
+    },
+    CreateAccount {
+        req: CreateAccountRequest,
+        reply: oneshot::Sender<Result<(), LedgerError>>,
+    },
+    SetAccountStatus {
+        req: SetAccountStatusRequest,
+        reply: oneshot::Sender<Result<(), LedgerError>>,
+    },
+    SetCanAliasModels {
+        req: SetCanAliasModelsRequest,
+        reply: oneshot::Sender<Result<(), LedgerError>>,
+    },
+    CreateVirtualKey {
+        req: CreateVirtualKeyRequest,
+        reply: oneshot::Sender<Result<CreateVirtualKeyResponse, LedgerError>>,
+    },
+    SetVirtualKeyStatus {
+        req: SetVirtualKeyStatusRequest,
+        reply: oneshot::Sender<Result<(), LedgerError>>,
+    },
     CreditExternal {
         req: CreditExternalRequest,
         reply: oneshot::Sender<Result<ExternalLedgerOpResponse, LedgerError>>,
@@ -1769,6 +2012,44 @@ impl LedgerSequencer {
                         }
                         SequencerCmd::SyncSchedule { req, reply } => {
                             let _ = reply.send(engine.sync_supply_schedule(&req));
+                        }
+                        SequencerCmd::UpsertSku { req, reply } => {
+                            let _ = reply.send(engine.upsert_sku(&req));
+                        }
+                        SequencerCmd::DeprecateSku { req, reply } => {
+                            let _ = reply.send(engine.deprecate_sku(&req));
+                        }
+                        SequencerCmd::UpdateResellerSettings { req, reply } => {
+                            let _ = reply.send(engine.update_reseller_settings(&req));
+                        }
+                        SequencerCmd::UpsertResellerSku { req, reply } => {
+                            let _ = reply.send(engine.upsert_reseller_sku(&req));
+                        }
+                        SequencerCmd::CreateAccount { req, reply } => {
+                            let _ = reply.send(engine.create_account(NewAccount {
+                                id: req.id,
+                                parent_id: req.parent_id,
+                                role: req.role,
+                                email: req.email,
+                                password_hash: req.password_hash,
+                                low_balance_alert_nano: req.low_balance_alert_nano,
+                            }));
+                        }
+                        SequencerCmd::SetAccountStatus { req, reply } => {
+                            let _ = reply.send(engine.set_account_status(&req.account_id, req.status));
+                        }
+                        SequencerCmd::SetCanAliasModels { req, reply } => {
+                            let _ = reply.send(
+                                engine.set_can_alias_models(&req.account_id, req.can_alias_models),
+                            );
+                        }
+                        SequencerCmd::CreateVirtualKey { req, reply } => {
+                            let _ = reply.send(engine.create_virtual_key_v2(&req));
+                        }
+                        SequencerCmd::SetVirtualKeyStatus { req, reply } => {
+                            let _ = reply.send(
+                                engine.set_virtual_key_status(&req.virtual_key_id, req.status),
+                            );
                         }
                         SequencerCmd::CreditExternal { req, reply } => {
                             let _ = reply.send(engine.credit_external(&req));
@@ -2058,6 +2339,233 @@ impl LedgerSequencer {
                     Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
                 }
             }
+            "ledger.upsert_sku" => {
+                let parsed: UpsertLedgerSkuRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::UpsertSku { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(sku)) => ok_json(id, rid, sku),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.deprecate_sku" => {
+                let parsed: DeprecateSkuRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::DeprecateSku { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(resp)) => ok_json(id, rid, resp),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.list_skus" => {
+                let guard = match self.reader.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return err_resp(
+                            id,
+                            rid,
+                            "internal_error",
+                            "reader lock poisoned".into(),
+                            false,
+                        );
+                    }
+                };
+                match catalog::list_skus(&guard) {
+                    Ok(skus) => ok_json(id, rid, ListLedgerSkusResponse { skus }),
+                    Err(e) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                }
+            }
+            "ledger.get_reseller_settings" => {
+                let parsed: GetResellerSettingsRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let guard = match self.reader.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return err_resp(
+                            id,
+                            rid,
+                            "internal_error",
+                            "reader lock poisoned".into(),
+                            false,
+                        );
+                    }
+                };
+                match catalog::get_reseller_settings(&guard, &parsed.account_id) {
+                    Ok(settings) => ok_json(id, rid, settings),
+                    Err(e) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                }
+            }
+            "ledger.update_reseller_settings" => {
+                let parsed: UpdateResellerSettingsRequest =
+                    match serde_json::from_value(req.payload) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return err_resp(id, rid, "invalid_payload", e.to_string(), false);
+                        }
+                    };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::UpdateResellerSettings { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(settings)) => ok_json(id, rid, settings),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.upsert_reseller_sku" => {
+                let parsed: UpsertResellerSkuRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::UpsertResellerSku { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(item)) => ok_json(id, rid, item),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.list_reseller_catalog" => {
+                let parsed: ListResellerCatalogRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let guard = match self.reader.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return err_resp(
+                            id,
+                            rid,
+                            "internal_error",
+                            "reader lock poisoned".into(),
+                            false,
+                        );
+                    }
+                };
+                match catalog::list_reseller_catalog(&guard, &parsed.account_id) {
+                    Ok(resp) => ok_json(id, rid, resp),
+                    Err(e) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                }
+            }
+            "ledger.create_account" => {
+                let parsed: CreateAccountRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::CreateAccount { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(())) => IpcResponse::ok(id, rid, json!({ "created": true })),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.set_account_status" => {
+                let parsed: SetAccountStatusRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::SetAccountStatus { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(())) => IpcResponse::ok(id, rid, json!({ "updated": true })),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.set_can_alias_models" => {
+                let parsed: SetCanAliasModelsRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::SetCanAliasModels { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(())) => IpcResponse::ok(id, rid, json!({ "updated": true })),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.create_virtual_key" => {
+                let parsed: CreateVirtualKeyRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::CreateVirtualKey { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(resp)) => ok_json(id, rid, resp),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
+            "ledger.set_virtual_key_status" => {
+                let parsed: SetVirtualKeyStatusRequest = match serde_json::from_value(req.payload) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp(id, rid, "invalid_payload", e.to_string(), false),
+                };
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = self
+                    .send_cmd(SequencerCmd::SetVirtualKeyStatus { req: parsed, reply })
+                    .await
+                {
+                    return err_resp(id, rid, "overloaded", e.to_string(), true);
+                }
+                match rx.await {
+                    Ok(Ok(())) => IpcResponse::ok(id, rid, json!({ "updated": true })),
+                    Ok(Err(e)) => err_resp(id, rid, "ledger_error", e.to_string(), false),
+                    Err(_) => err_resp(id, rid, "internal_error", "sequencer dropped".into(), true),
+                }
+            }
             other => err_resp(
                 id,
                 rid,
@@ -2114,7 +2622,7 @@ fn scale_rate_bps(rate: NanoUsd, ratio_bps: u32) -> Result<NanoUsd, MathError> {
         .map_err(|_| MathError::Overflow)
 }
 
-fn load_ancestor_chain(
+pub(crate) fn load_ancestor_chain(
     conn: &Connection,
     leaf_account_id: &str,
 ) -> Result<Vec<AccountRow>, LedgerError> {
@@ -2235,8 +2743,12 @@ fn reject_permit(http_status: u16, code: &str, retry_after_sec: Option<u64>) -> 
         routing_pool_id: None,
         fallback_mode: FallbackMode::Auto,
         primary_buy_price_ceiling_nano: NanoUsd::ZERO,
+        primary_buy_output_price_ceiling_nano: None,
         primary_sell_price_ceiling_nano: NanoUsd::ZERO,
         price_version_id: None,
+        resolved_sku_id: None,
+        migrated_from_sku_id: None,
+        served_appearance_name: None,
         max_tokens_cap: None,
         reserved_nano: NanoUsd::ZERO,
         reservation_ttl_sec: 0,
@@ -2280,14 +2792,14 @@ fn parse_status(s: &str) -> NodeStatus {
     }
 }
 
-fn mapping_to_str(m: MappingMode) -> &'static str {
+pub(crate) fn mapping_to_str(m: MappingMode) -> &'static str {
     match m {
         MappingMode::Pooled1ToMany => "pooled_1_to_many",
         MappingMode::Dedicated1To1 => "dedicated_1_to_1",
     }
 }
 
-fn parse_mapping(s: &str) -> MappingMode {
+pub(crate) fn parse_mapping(s: &str) -> MappingMode {
     if s == "dedicated_1_to_1" {
         MappingMode::Dedicated1To1
     } else {
@@ -2311,7 +2823,7 @@ fn parse_fallback(s: &str) -> FallbackMode {
     }
 }
 
-fn provider_to_str(p: brainy_types::ProviderKind) -> &'static str {
+pub(crate) fn provider_to_str(p: brainy_types::ProviderKind) -> &'static str {
     match p {
         brainy_types::ProviderKind::Openrouter => "openrouter",
         brainy_types::ProviderKind::TencentTokenhub => "tencent_tokenhub",
@@ -2525,6 +3037,8 @@ mod tests {
                 upstream_generation_id: None,
                 requested_model: "deepseek-v3.2".into(),
                 served_model: "deepseek-v3.2".into(),
+                requested_sku_id: None,
+                served_sku_id: None,
                 is_fallback: false,
                 price_version_id: Some("pv_dec01".into()),
                 input_tokens: 1_000_000,
@@ -2535,6 +3049,8 @@ mod tests {
                 upstream_cost_nano: NanoUsd::new(300_000_000),
                 route_buy_input_nano_per_1m: NanoUsd::new(100_000_000),
                 route_buy_output_nano_per_1m: NanoUsd::new(200_000_000),
+                route_base_sell_input_nano_per_1m: None,
+                route_base_sell_output_nano_per_1m: None,
                 ttft_ms: Some(120),
                 total_ms: Some(900),
                 disconnected_early: false,
@@ -2590,6 +3106,8 @@ mod tests {
                 upstream_generation_id: None,
                 requested_model: "deepseek-v3.2".into(),
                 served_model: "deepseek-v3.2".into(),
+                requested_sku_id: None,
+                served_sku_id: None,
                 is_fallback: false,
                 price_version_id: Some("pv_dec31".into()),
                 input_tokens: 500_000,
@@ -2600,6 +3118,8 @@ mod tests {
                 upstream_cost_nano: NanoUsd::new(900_000_000),
                 route_buy_input_nano_per_1m: NanoUsd::new(200_000_000),
                 route_buy_output_nano_per_1m: NanoUsd::new(400_000_000),
+                route_base_sell_input_nano_per_1m: None,
+                route_base_sell_output_nano_per_1m: None,
                 ttft_ms: Some(150),
                 total_ms: Some(2500),
                 disconnected_early: false,
@@ -2845,6 +3365,8 @@ mod tests {
                     upstream_generation_id: Some("gen-1".into()),
                     requested_model: "deepseek-v3.2".into(),
                     served_model: "deepseek-v3.2".into(),
+                    requested_sku_id: None,
+                    served_sku_id: None,
                     is_fallback: false,
                     price_version_id: permit.price_version_id,
                     input_tokens: 1_000,
@@ -2855,6 +3377,8 @@ mod tests {
                     upstream_cost_nano: NanoUsd::new(500),
                     route_buy_input_nano_per_1m: NanoUsd::new(140_000_000),
                     route_buy_output_nano_per_1m: NanoUsd::new(280_000_000),
+                    route_base_sell_input_nano_per_1m: None,
+                    route_base_sell_output_nano_per_1m: None,
                     ttft_ms: Some(120),
                     total_ms: Some(450),
                     disconnected_early: false,
@@ -2937,6 +3461,374 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = rt_task.await;
         let _ = ctrl_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sku_lifecycle_reseller_catalog_aliasing_cutover_and_nofail_settle() {
+        let t0: i64 = 1_800_000_000_000;
+        let retire_at: i64 = t0 + 86_400_000;
+        let clock = Arc::new(FakeClock::new(t0));
+        let (dir, mut engine, _legacy_key_hex) = setup_hierarchy(Arc::clone(&clock));
+
+        // 1. Reseller A enables auto_add_new_skus (+20% default); Reseller B disables auto_add_new_skus (+10% default).
+        engine
+            .update_reseller_settings(&UpdateResellerSettingsRequest {
+                account_id: "res_a".into(),
+                auto_add_new_skus: true,
+                default_input_markup_bps: 2_000,
+                default_output_markup_bps: 2_000,
+            })
+            .unwrap();
+        engine
+            .update_reseller_settings(&UpdateResellerSettingsRequest {
+                account_id: "res_b".into(),
+                auto_add_new_skus: false,
+                default_input_markup_bps: 1_000,
+                default_output_markup_bps: 1_000,
+            })
+            .unwrap();
+
+        // 2. Admin adds SKU 101 (buy $0.10/$0.20, base_sell $0.15/$0.30). Negative margin rejected!
+        let bad_sku = UpsertLedgerSkuRequest {
+            sku_id: "bad".into(),
+            internal_name: "bad".into(),
+            appearance_name: "bad".into(),
+            access_mode: MappingMode::Pooled1ToMany,
+            platform_id: ProviderKind::TencentTokenhub,
+            upstream_model_id: "deepseek-v3.2".into(),
+            provider_currency: "USD".into(),
+            seller_currency: "USD".into(),
+            manual_fx_rate_micros: 1_000_000,
+            buy_input_nano_per_1m: NanoUsd::new(200_000_000),
+            buy_output_nano_per_1m: NanoUsd::new(400_000_000),
+            base_sell_input_nano_per_1m: NanoUsd::new(150_000_000),
+            base_sell_output_nano_per_1m: NanoUsd::new(400_000_000),
+            cache_read_ratio_bps: 2_500,
+            cache_write_ratio_bps: 10_000,
+            reasoning_output_ratio_bps: 10_000,
+            fallback_sku_ids: vec![],
+        };
+        assert!(engine.upsert_sku(&bad_sku).is_err());
+
+        let sku_101 = UpsertLedgerSkuRequest {
+            sku_id: "101".into(),
+            internal_name: "tencent-deepseek-flash".into(),
+            appearance_name: "deepseek-flash_t".into(),
+            access_mode: MappingMode::Pooled1ToMany,
+            platform_id: ProviderKind::TencentTokenhub,
+            upstream_model_id: "deepseek-v3.2".into(),
+            provider_currency: "USD".into(),
+            seller_currency: "USD".into(),
+            manual_fx_rate_micros: 1_000_000,
+            buy_input_nano_per_1m: NanoUsd::new(100_000_000),
+            buy_output_nano_per_1m: NanoUsd::new(200_000_000),
+            base_sell_input_nano_per_1m: NanoUsd::new(150_000_000),
+            base_sell_output_nano_per_1m: NanoUsd::new(300_000_000),
+            cache_read_ratio_bps: 2_500,
+            cache_write_ratio_bps: 10_000,
+            reasoning_output_ratio_bps: 10_000,
+            fallback_sku_ids: vec!["102".into()],
+        };
+        engine.upsert_sku(&sku_101).unwrap();
+
+        // Immutability check: changing price on SKU 101 in-place MUST fail!
+        let mut mutated_101 = sku_101.clone();
+        mutated_101.base_sell_input_nano_per_1m = NanoUsd::new(180_000_000);
+        assert!(engine.upsert_sku(&mutated_101).is_err());
+
+        // Verify Reseller A auto-added SKU 101 (+20%) while Reseller B has it disabled until manually enabled!
+        let cat_a = engine.list_reseller_catalog("res_a").unwrap();
+        assert!(cat_a.items[0].enabled);
+        assert_eq!(cat_a.items[0].input_markup_bps, 2_000);
+        assert_eq!(cat_a.items[0].effective_appearance_name, "deepseek-flash_t");
+        let cat_b = engine.list_reseller_catalog("res_b").unwrap();
+        assert!(!cat_b.items[0].enabled);
+
+        // 3. Admin-gated custom appearance names (DEC-019): blocked when can_alias_models=false!
+        assert!(
+            engine
+                .upsert_reseller_sku(&UpsertResellerSkuRequest {
+                    account_id: "res_a".into(),
+                    sku_id: "101".into(),
+                    enabled: true,
+                    input_markup_bps: 2_000,
+                    output_markup_bps: 2_000,
+                    custom_appearance_name: Some("Model A".into()),
+                })
+                .is_err()
+        );
+        // Enable aliasing on Reseller A ONLY; Reseller B inherits "Model A" read-only!
+        engine.set_can_alias_models("res_a", true).unwrap();
+        let item_a = engine
+            .upsert_reseller_sku(&UpsertResellerSkuRequest {
+                account_id: "res_a".into(),
+                sku_id: "101".into(),
+                enabled: true,
+                input_markup_bps: 2_000,
+                output_markup_bps: 2_000,
+                custom_appearance_name: Some("Model A".into()),
+            })
+            .unwrap();
+        assert_eq!(item_a.effective_appearance_name, "Model A");
+
+        let item_b = engine
+            .upsert_reseller_sku(&UpsertResellerSkuRequest {
+                account_id: "res_b".into(),
+                sku_id: "101".into(),
+                enabled: true,
+                input_markup_bps: 1_000,
+                output_markup_bps: 1_000,
+                custom_appearance_name: None,
+            })
+            .unwrap();
+        assert_eq!(item_b.parent_appearance_name, "Model A");
+        assert_eq!(item_b.effective_appearance_name, "Model A");
+        assert!(!item_b.can_edit_appearance_name);
+
+        // 4. End-user-only fallback_mode: reseller key with NoFail MUST be rejected!
+        assert!(
+            engine
+                .create_virtual_key_v2(&CreateVirtualKeyRequest {
+                    id: "vk_res_bad".into(),
+                    account_id: "res_a".into(),
+                    parent_key_id: None,
+                    access_mode: MappingMode::Pooled1ToMany,
+                    product_id: None,
+                    raw_key: "sk-br-res-bad-123".into(),
+                    name: "Reseller key".into(),
+                    fallback_mode: FallbackMode::NoFail,
+                    pinned_slot_id: None,
+                    credit_limit_nano: None,
+                    max_child_keys: 0,
+                    rpm_limit: None,
+                    tpm_limit: None,
+                    max_concurrency: 5,
+                    max_tokens_cap: None,
+                    allowed_models: None,
+                    allowed_ips: None,
+                    expires_at_ms: None,
+                })
+                .is_err()
+        );
+
+        // Create end-user NoFail key subscribed only to SKU 101!
+        let user_raw_key = "sk-br-sku-user-nofail-999";
+        let vk_resp = engine
+            .create_virtual_key_v2(&CreateVirtualKeyRequest {
+                id: "vk_sku_user".into(),
+                account_id: "user_u".into(),
+                parent_key_id: None,
+                access_mode: MappingMode::Pooled1ToMany,
+                product_id: None,
+                raw_key: user_raw_key.into(),
+                name: "User SKU Key".into(),
+                fallback_mode: FallbackMode::NoFail,
+                pinned_slot_id: None,
+                credit_limit_nano: None,
+                max_child_keys: 0,
+                rpm_limit: None,
+                tpm_limit: None,
+                max_concurrency: 5,
+                max_tokens_cap: None,
+                allowed_models: Some(vec!["101".into()]),
+                allowed_ips: None,
+                expires_at_ms: None,
+            })
+            .unwrap();
+        assert_eq!(vk_resp.access_mode, MappingMode::Pooled1ToMany);
+        let user_key_hex = to_hex(&hash_secret_with_pepper(&[7_u8; 32], user_raw_key));
+
+        // 5. Preflight using Reseller A's appearance name "Model A" -> resolves SKU 101 & exact input+output ceilings!
+        let req_fb = RequestId::new_v7();
+        let pf1 = engine
+            .preflight(&PreflightRequest {
+                key_prefix: vk_resp.key_prefix.clone(),
+                key_hash_hex: user_key_hex.clone(),
+                requested_model: "Model A".into(),
+                endpoint_kind: EndpointKind::Chat,
+                client_ip: "1.2.3.4".into(),
+                est_input_tokens: 100_000,
+                request_id: req_fb,
+                gateway_instance_id: "gw-1".into(),
+            })
+            .unwrap();
+        assert!(pf1.allowed);
+        assert_eq!(pf1.resolved_sku_id.as_deref(), Some("101"));
+        assert_eq!(pf1.migrated_from_sku_id, None);
+        assert_eq!(pf1.served_appearance_name.as_deref(), Some("Model A"));
+        assert_eq!(
+            pf1.primary_buy_price_ceiling_nano,
+            NanoUsd::new(100_000_000)
+        );
+        assert_eq!(
+            pf1.primary_buy_output_price_ceiling_nano,
+            Some(NanoUsd::new(200_000_000))
+        );
+
+        // Settle via NoFail fallback SKU 102 (buy $0.30/$0.60, base_sell $0.36/$0.72) on 100k in + 50k out:
+        // Root sell = $0.072; R1 (+20%) = $0.0864; R2 (+10%) = $0.09504 -> User U pays $0.09504!
+        let fb_receipt = engine
+            .settle(&SettleRequest {
+                request_id: req_fb,
+                concurrency_lease_id: pf1.concurrency_lease_id.unwrap(),
+                upstream_slot_id: "or-1".into(),
+                provider_kind: ProviderKind::Openrouter,
+                upstream_generation_id: Some("gen-or-fb".into()),
+                requested_model: "Model A".into(),
+                served_model: "102".into(),
+                requested_sku_id: Some("101".into()),
+                served_sku_id: Some("102".into()),
+                is_fallback: true,
+                price_version_id: Some("sku:102".into()),
+                input_tokens: 100_000,
+                output_tokens: 50_000,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                upstream_cost_nano: NanoUsd::new(60_000_000),
+                route_buy_input_nano_per_1m: NanoUsd::new(300_000_000),
+                route_buy_output_nano_per_1m: NanoUsd::new(600_000_000),
+                route_base_sell_input_nano_per_1m: Some(NanoUsd::new(360_000_000)),
+                route_base_sell_output_nano_per_1m: Some(NanoUsd::new(720_000_000)),
+                ttft_ms: Some(120),
+                total_ms: Some(600),
+                disconnected_early: false,
+            })
+            .unwrap();
+        assert!(fb_receipt.settled);
+        assert_eq!(
+            fb_receipt.per_hop_charges[0].buy_nano,
+            NanoUsd::new(60_000_000)
+        );
+        assert_eq!(
+            fb_receipt.per_hop_charges[0].sell_nano,
+            NanoUsd::new(72_000_000)
+        );
+        assert_eq!(
+            fb_receipt.per_hop_charges[1].buy_nano,
+            NanoUsd::new(72_000_000)
+        );
+        assert_eq!(
+            fb_receipt.per_hop_charges[1].sell_nano,
+            NanoUsd::new(86_400_000)
+        );
+        assert_eq!(
+            fb_receipt.per_hop_charges[2].buy_nano,
+            NanoUsd::new(86_400_000)
+        );
+        assert_eq!(
+            fb_receipt.per_hop_charges[2].sell_nano,
+            NanoUsd::new(95_040_000)
+        );
+        assert_eq!(
+            fb_receipt.per_hop_charges[3].buy_nano,
+            NanoUsd::new(95_040_000)
+        );
+
+        // 6. Schedule price change via replacement SKU 103 ($0.20/$0.40 base_sell) effective at retire_at:
+        let dep_resp = engine
+            .deprecate_sku(&DeprecateSkuRequest {
+                old_sku_id: "101".into(),
+                replacement_sku: UpsertLedgerSkuRequest {
+                    sku_id: "103".into(),
+                    internal_name: "tencent-deepseek-flash-v2".into(),
+                    appearance_name: "deepseek-flash_t".into(),
+                    access_mode: MappingMode::Pooled1ToMany,
+                    platform_id: ProviderKind::TencentTokenhub,
+                    upstream_model_id: "deepseek-v3.2".into(),
+                    provider_currency: "USD".into(),
+                    seller_currency: "USD".into(),
+                    manual_fx_rate_micros: 1_000_000,
+                    buy_input_nano_per_1m: NanoUsd::new(140_000_000),
+                    buy_output_nano_per_1m: NanoUsd::new(280_000_000),
+                    base_sell_input_nano_per_1m: NanoUsd::new(200_000_000),
+                    base_sell_output_nano_per_1m: NanoUsd::new(400_000_000),
+                    cache_read_ratio_bps: 2_500,
+                    cache_write_ratio_bps: 10_000,
+                    reasoning_output_ratio_bps: 10_000,
+                    fallback_sku_ids: vec!["102".into()],
+                },
+                retire_at_ms: retire_at,
+            })
+            .unwrap();
+        assert_eq!(dep_resp.resellers_migrated, 2);
+        // Notices sent to Reseller A, Reseller B, AND End-User U (3 active affected accounts)!
+        assert_eq!(dep_resp.notifications_queued, 3);
+
+        // Verify white-labeled notices exist in notify outbox with "Model A" for User U (no internal name!).
+        let reader = engine.open_concurrent_reader().unwrap();
+        let notices = read_outbox_pull(
+            &reader,
+            &OutboxPullRequest {
+                consumer_name: "test-notify".into(),
+                topic: Some("notify".into()),
+                after_seq: 0,
+                limit: 20,
+            },
+        )
+        .unwrap();
+        let user_notice = notices
+            .events
+            .iter()
+            .find(|e| {
+                e.event_type == "sku_price_change_scheduled" && e.payload_json.contains("user_u")
+            })
+            .expect("expected white-labeled user notice");
+        assert!(
+            user_notice
+                .payload_json
+                .contains("\"visible_appearance_name\":\"Model A\"")
+        );
+        assert!(!user_notice.payload_json.contains("tencent-deepseek-flash"));
+
+        // Before retire_at: "Model A" still routes to SKU 101.
+        let pf_before = engine
+            .preflight(&PreflightRequest {
+                key_prefix: vk_resp.key_prefix.clone(),
+                key_hash_hex: user_key_hex.clone(),
+                requested_model: "Model A".into(),
+                endpoint_kind: EndpointKind::Chat,
+                client_ip: "1.2.3.4".into(),
+                est_input_tokens: 10_000,
+                request_id: RequestId::new_v7(),
+                gateway_instance_id: "gw-1".into(),
+            })
+            .unwrap();
+        assert!(pf_before.allowed);
+        assert_eq!(pf_before.resolved_sku_id.as_deref(), Some("101"));
+        assert_eq!(pf_before.migrated_from_sku_id, None);
+
+        // Advance clock to retire_at: "Model A" automatically migrates 101 -> 103 with carried-forward markups!
+        clock.set(retire_at);
+        let pf_after = engine
+            .preflight(&PreflightRequest {
+                key_prefix: vk_resp.key_prefix,
+                key_hash_hex: user_key_hex,
+                requested_model: "Model A".into(),
+                endpoint_kind: EndpointKind::Chat,
+                client_ip: "1.2.3.4".into(),
+                est_input_tokens: 10_000,
+                request_id: RequestId::new_v7(),
+                gateway_instance_id: "gw-1".into(),
+            })
+            .unwrap();
+        assert!(pf_after.allowed);
+        assert_eq!(pf_after.resolved_sku_id.as_deref(), Some("103"));
+        assert_eq!(pf_after.migrated_from_sku_id.as_deref(), Some("101"));
+        assert_eq!(
+            pf_after.primary_buy_price_ceiling_nano,
+            NanoUsd::new(140_000_000)
+        );
+        // Carried-forward: Base sell $0.20 -> R1 (+20%) $0.24 -> R2 (+10%) $0.264!
+        assert_eq!(
+            pf_after.ancestor_chain[3].buy_input_nano_per_1m,
+            NanoUsd::new(264_000_000)
+        );
+
+        // Verify migration idempotency + ledger conservation & BLAKE3 chain!
+        db::run_migrations(&engine.writer).unwrap();
+        engine.verify_integrity().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

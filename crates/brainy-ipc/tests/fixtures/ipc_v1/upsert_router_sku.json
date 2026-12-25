@@ -1,0 +1,21 @@
+{
+  "sku_id": "101",
+  "internal_name": "tencent-deepseek-flash",
+  "appearance_name": "deepseek-flash_t",
+  "access_mode": "pooled_1_to_many",
+  "platform_id": "tencent_tokenhub",
+  "upstream_model_id": "deepseek-v3.2",
+  "buy_input_nano_per_1m": 100000000,
+  "buy_output_nano_per_1m": 200000000,
+  "base_sell_input_nano_per_1m": 150000000,
+  "base_sell_output_nano_per_1m": 300000000,
+  "fallback_sku_ids": ["102"],
+  "key_bindings": [
+    {
+      "upstream_key_id": "tc-key-1",
+      "rpm_limit": 300,
+      "tpm_limit": 5000000,
+      "priority": 1
+    }
+  ]
+}

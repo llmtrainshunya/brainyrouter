@@ -28,16 +28,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let providers_dir = PathBuf::from(
         std::env::var("BRAINY_PROVIDERS_DIR").unwrap_or_else(|_| "config/providers".into()),
     );
-    let runtime_cfg: Option<RuntimeTopologyConfig> =
-        if let Ok(path) = std::env::var("BRAINY_ROUTER_CONFIG") {
+    let runtime_cfg_path = std::env::var("BRAINY_ROUTER_STATE_PATH")
+        .or_else(|_| std::env::var("BRAINY_ROUTER_CONFIG"))
+        .ok()
+        .map(PathBuf::from);
+    let runtime_cfg: Option<RuntimeTopologyConfig> = match &runtime_cfg_path {
+        Some(path) if path.exists() => {
             let raw = std::fs::read_to_string(path)?;
             Some(toml::from_str(&raw)?)
-        } else {
-            None
-        };
+        }
+        _ => None,
+    };
 
     let catalog = ProviderCatalog::load_from_dir(&providers_dir, runtime_cfg.as_ref())?;
-    let (slots, pools) = runtime_cfg.map(|c| (c.slots, c.pools)).unwrap_or_default();
+    let (slots, pools, skus) = runtime_cfg
+        .map(|c| (c.slots, c.pools, c.skus))
+        .unwrap_or_default();
 
     let run_dir = PathBuf::from(
         std::env::var("BRAINY_RUN_DIR").unwrap_or_else(|_| "/run/brainyrouter".into()),
@@ -47,13 +53,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let rt_sock = run_dir.join("router-rt.sock");
     let ctrl_sock = run_dir.join("router-ctrl.sock");
 
-    let engine = Arc::new(RouterEngine::new(
+    let mut raw_engine = RouterEngine::new_with_skus(
         catalog,
         slots,
         pools,
+        skus,
         Arc::new(SystemRouterClock),
         Arc::new(IpcSecretFetcher::new(secrets_sock)),
-    ));
+    );
+    if let Some(path) = runtime_cfg_path {
+        raw_engine = raw_engine.with_persistence(path);
+    }
+    let engine = Arc::new(raw_engine);
 
     // Best-effort initial supply-schedule push to brainy-ledger (DEC-035).
     if ledger_ctrl_sock.exists() {

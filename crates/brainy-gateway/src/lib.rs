@@ -568,6 +568,11 @@ impl GatewayServer {
         let mut last_err_status = StatusCode::SERVICE_UNAVAILABLE;
         let mut last_err_code = "upstream_unavailable".to_string();
         let mut last_err_msg = "no eligible upstream route available".to_string();
+        let route_target_model = permit
+            .resolved_sku_id
+            .clone()
+            .unwrap_or_else(|| requested_model.clone());
+        let migrated_from = permit.migrated_from_sku_id.clone();
 
         // Step 2: Route + Direct Upstream HTTP/SSE loop.
         for _attempt in 0..max_attempts {
@@ -576,10 +581,12 @@ impl GatewayServer {
                 mapping_mode,
                 pinned_slot_id: permit.pinned_slot_id.clone(),
                 routing_pool_id: permit.routing_pool_id.clone(),
-                requested_model: requested_model.clone(),
+                requested_model: route_target_model.clone(),
                 fallback_mode: permit.fallback_mode,
                 max_allowed_buy_price_nano: Some(permit.primary_buy_price_ceiling_nano),
+                max_allowed_buy_output_price_nano: permit.primary_buy_output_price_ceiling_nano,
                 excluded_slot_ids: excluded_slot_ids.clone(),
+                excluded_sku_ids: Vec::new(),
                 key_tag_hash: key_tag_hash.clone(),
                 caller_user: caller_user.clone(),
                 caller_session_id: caller_session.clone(),
@@ -661,6 +668,8 @@ impl GatewayServer {
                                 request_id,
                                 lease_id,
                                 requested_model,
+                                permit.resolved_sku_id.clone(),
+                                migrated_from,
                                 est_input_tokens,
                                 decision,
                                 upstream_resp,
@@ -674,6 +683,8 @@ impl GatewayServer {
                                 request_id,
                                 &lease_id,
                                 &requested_model,
+                                permit.resolved_sku_id.as_deref(),
+                                migrated_from.as_deref(),
                                 est_input_tokens,
                                 &decision,
                                 upstream_resp,
@@ -708,6 +719,7 @@ impl GatewayServer {
                             total_ms: Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
                             ),
+                            est_tokens_reserved: est_input_tokens,
                             actual_total_tokens: 0,
                         },
                     )
@@ -740,6 +752,7 @@ impl GatewayServer {
                             total_ms: Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
                             ),
+                            est_tokens_reserved: est_input_tokens,
                             actual_total_tokens: 0,
                         },
                     )
@@ -764,6 +777,8 @@ impl GatewayServer {
         request_id: RequestId,
         lease_id: &str,
         requested_model: &str,
+        requested_sku_id: Option<&str>,
+        migrated_from_sku_id: Option<&str>,
         est_input_tokens: u64,
         decision: &RouteDecision,
         upstream_resp: Response<Incoming>,
@@ -819,6 +834,7 @@ impl GatewayServer {
                 retry_after_sec: None,
                 ttft_ms: Some(ttft_ms),
                 total_ms: Some(total_ms),
+                est_tokens_reserved: est_input_tokens,
                 actual_total_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
             },
         )
@@ -834,6 +850,8 @@ impl GatewayServer {
                 upstream_generation_id: gen_id,
                 requested_model: requested_model.to_string(),
                 served_model: decision.served_model_alias.clone(),
+                requested_sku_id: requested_sku_id.map(String::from),
+                served_sku_id: decision.served_sku_id.clone(),
                 is_fallback: decision.is_fallback,
                 price_version_id: decision.price_version_id.clone(),
                 input_tokens: usage.input_tokens,
@@ -844,6 +862,8 @@ impl GatewayServer {
                 upstream_cost_nano: upstream_cost,
                 route_buy_input_nano_per_1m: decision.route_buy_input_nano_per_1m,
                 route_buy_output_nano_per_1m: decision.route_buy_output_nano_per_1m,
+                route_base_sell_input_nano_per_1m: decision.route_base_sell_input_nano_per_1m,
+                route_base_sell_output_nano_per_1m: decision.route_base_sell_output_nano_per_1m,
                 ttft_ms: Some(ttft_ms),
                 total_ms: Some(total_ms),
                 disconnected_early: false,
@@ -859,6 +879,11 @@ impl GatewayServer {
             request_id,
             Some(&decision.served_model_alias),
         );
+        if let Some(orig) = migrated_from_sku_id
+            && let Ok(hv) = HeaderValue::from_str(orig)
+        {
+            resp.headers_mut().insert("x-brainy-migrated-from", hv);
+        }
         resp
     }
 
@@ -868,6 +893,8 @@ impl GatewayServer {
         request_id: RequestId,
         lease_id: String,
         requested_model: String,
+        requested_sku_id: Option<String>,
+        migrated_from_sku_id: Option<String>,
         est_input_tokens: u64,
         decision: RouteDecision,
         upstream_resp: Response<Incoming>,
@@ -949,7 +976,7 @@ impl GatewayServer {
                                 .await
                                 .is_err()
                         {
-                            // Client disconnected mid-stream -> cancel upstream immediately (DEC-006)!
+                            // Client disconnected mid-stream -> cancel upstream immediately (DEC-007)!
                             disconnected_early = true;
                             break;
                         }
@@ -981,6 +1008,7 @@ impl GatewayServer {
                         retry_after_sec: None,
                         ttft_ms: Some(ttft_ms),
                         total_ms: Some(total_ms),
+                        est_tokens_reserved: est_input_tokens,
                         actual_total_tokens: 0,
                     },
                 )
@@ -1015,6 +1043,7 @@ impl GatewayServer {
                     retry_after_sec: None,
                     ttft_ms: Some(ttft_ms),
                     total_ms: Some(total_ms),
+                    est_tokens_reserved: est_input_tokens,
                     actual_total_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
                 },
             )
@@ -1030,6 +1059,8 @@ impl GatewayServer {
                     upstream_generation_id: gen_id,
                     requested_model,
                     served_model: decision.served_model_alias,
+                    requested_sku_id,
+                    served_sku_id: decision.served_sku_id,
                     is_fallback: decision.is_fallback,
                     price_version_id: decision.price_version_id,
                     input_tokens: usage.input_tokens,
@@ -1040,6 +1071,8 @@ impl GatewayServer {
                     upstream_cost_nano: upstream_cost,
                     route_buy_input_nano_per_1m: decision.route_buy_input_nano_per_1m,
                     route_buy_output_nano_per_1m: decision.route_buy_output_nano_per_1m,
+                    route_base_sell_input_nano_per_1m: decision.route_base_sell_input_nano_per_1m,
+                    route_base_sell_output_nano_per_1m: decision.route_base_sell_output_nano_per_1m,
                     ttft_ms: Some(ttft_ms),
                     total_ms: Some(total_ms),
                     disconnected_early,
@@ -1056,6 +1089,11 @@ impl GatewayServer {
             request_id,
             Some(&served_model_hdr),
         );
+        if let Some(ref orig) = migrated_from_sku_id
+            && let Ok(hv) = HeaderValue::from_str(orig)
+        {
+            resp.headers_mut().insert("x-brainy-migrated-from", hv);
+        }
         resp.headers_mut()
             .insert("cache-control", HeaderValue::from_static("no-cache"));
         resp

@@ -6,7 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use brainy_types::{EndpointKind, FallbackMode, MappingMode, NanoUsd, ProviderKind, RequestId};
+use brainy_types::{
+    EndpointKind, FallbackMode, MappingMode, NanoUsd, NodeStatus, ProviderKind, RequestId,
+    SkuLifecycleStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,9 +66,17 @@ pub struct PreflightPermit {
     #[serde(default)]
     pub primary_buy_price_ceiling_nano: NanoUsd,
     #[serde(default)]
+    pub primary_buy_output_price_ceiling_nano: Option<NanoUsd>,
+    #[serde(default)]
     pub primary_sell_price_ceiling_nano: NanoUsd,
     #[serde(default)]
     pub price_version_id: Option<String>,
+    #[serde(default)]
+    pub resolved_sku_id: Option<String>,
+    #[serde(default)]
+    pub migrated_from_sku_id: Option<String>,
+    #[serde(default)]
+    pub served_appearance_name: Option<String>,
     #[serde(default)]
     pub max_tokens_cap: Option<u64>,
     #[serde(default)]
@@ -89,6 +100,10 @@ pub struct SettleRequest {
     pub requested_model: String,
     pub served_model: String,
     #[serde(default)]
+    pub requested_sku_id: Option<String>,
+    #[serde(default)]
+    pub served_sku_id: Option<String>,
+    #[serde(default)]
     pub is_fallback: bool,
     #[serde(default)]
     pub price_version_id: Option<String>,
@@ -103,6 +118,10 @@ pub struct SettleRequest {
     pub upstream_cost_nano: NanoUsd,
     pub route_buy_input_nano_per_1m: NanoUsd,
     pub route_buy_output_nano_per_1m: NanoUsd,
+    #[serde(default)]
+    pub route_base_sell_input_nano_per_1m: Option<NanoUsd>,
+    #[serde(default)]
+    pub route_base_sell_output_nano_per_1m: Option<NanoUsd>,
     #[serde(default)]
     pub ttft_ms: Option<u64>,
     #[serde(default)]
@@ -279,7 +298,11 @@ pub struct RouteRequest {
     #[serde(default)]
     pub max_allowed_buy_price_nano: Option<NanoUsd>,
     #[serde(default)]
+    pub max_allowed_buy_output_price_nano: Option<NanoUsd>,
+    #[serde(default)]
     pub excluded_slot_ids: Vec<String>,
+    #[serde(default)]
+    pub excluded_sku_ids: Vec<String>,
     pub key_tag_hash: String,
     #[serde(default)]
     pub caller_user: Option<String>,
@@ -311,6 +334,8 @@ pub struct RouteCandidateTrace {
     pub reason: String,
     #[serde(default)]
     pub buy_input_nano_per_1m: Option<NanoUsd>,
+    #[serde(default)]
+    pub buy_output_nano_per_1m: Option<NanoUsd>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +344,8 @@ pub struct RouteTrace {
     pub fallback_mode: FallbackMode,
     #[serde(default)]
     pub price_ceiling_nano: Option<NanoUsd>,
+    #[serde(default)]
+    pub output_price_ceiling_nano: Option<NanoUsd>,
     #[serde(default)]
     pub candidates: Vec<RouteCandidateTrace>,
 }
@@ -334,11 +361,17 @@ pub struct RouteDecision {
     pub resolved_upstream_model: String,
     pub served_model_alias: String,
     #[serde(default)]
+    pub served_sku_id: Option<String>,
+    #[serde(default)]
     pub is_fallback: bool,
     #[serde(default)]
     pub price_version_id: Option<String>,
     pub route_buy_input_nano_per_1m: NanoUsd,
     pub route_buy_output_nano_per_1m: NanoUsd,
+    #[serde(default)]
+    pub route_base_sell_input_nano_per_1m: Option<NanoUsd>,
+    #[serde(default)]
+    pub route_base_sell_output_nano_per_1m: Option<NanoUsd>,
     #[serde(default)]
     pub injected_body_fields: InjectedBodyFields,
     pub timeout_ttft_ms: u64,
@@ -362,6 +395,8 @@ pub struct RouteOutcomeReport {
     #[serde(default)]
     pub total_ms: Option<u64>,
     #[serde(default)]
+    pub est_tokens_reserved: u64,
+    #[serde(default)]
     pub actual_total_tokens: u64,
 }
 
@@ -371,7 +406,13 @@ pub struct RouterExplainRequest {
     pub requested_model: String,
     pub fallback_mode: FallbackMode,
     #[serde(default)]
+    pub mapping_mode: Option<MappingMode>,
+    #[serde(default)]
+    pub pinned_slot_id: Option<String>,
+    #[serde(default)]
     pub max_allowed_buy_price_nano: Option<NanoUsd>,
+    #[serde(default)]
+    pub max_allowed_buy_output_price_nano: Option<NanoUsd>,
     pub est_tokens: u64,
 }
 
@@ -381,6 +422,463 @@ pub struct RouterExplainResponse {
     pub selected_slot_id: Option<String>,
     pub selected_model: Option<String>,
     pub trace: RouteTrace,
+}
+
+// --- router-ctrl.sock Live Platform / UpstreamKey / SKU CRUD (DEC-039) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformCapabilitiesDto {
+    #[serde(default = "default_true_ipc")]
+    pub user: bool,
+    #[serde(default)]
+    pub session_id: bool,
+    #[serde(default)]
+    pub prompt_cache_key: bool,
+    #[serde(default = "default_true_ipc")]
+    pub include_usage: bool,
+    #[serde(default = "default_max_session_len_ipc")]
+    pub max_session_id_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformLimitsDto {
+    #[serde(default = "default_rpm_ipc")]
+    pub default_rpm: u64,
+    #[serde(default = "default_tpm_ipc")]
+    pub default_tpm: u64,
+    #[serde(default = "default_rpd_ipc")]
+    pub default_rpd: u64,
+    #[serde(default = "default_proactive_pct_ipc")]
+    pub proactive_shift_pct: u8,
+    #[serde(default)]
+    pub enforce_account_cap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformErrorRulesDto {
+    #[serde(default)]
+    pub slot_fatal_statuses: Vec<u16>,
+    #[serde(default)]
+    pub cooldown_statuses: Vec<u16>,
+    #[serde(default = "default_cooldown_sec_ipc")]
+    pub default_cooldown_sec: u64,
+    #[serde(default)]
+    pub fatal_body_markers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformConfigDto {
+    pub provider: ProviderKind,
+    pub base_url: String,
+    #[serde(default = "default_ttft_ms_ipc")]
+    pub timeout_ttft_ms: u64,
+    #[serde(default)]
+    pub keepalive_comment: Option<String>,
+    #[serde(default)]
+    pub scrub_terms: Vec<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    pub capabilities: PlatformCapabilitiesDto,
+    pub limits: PlatformLimitsDto,
+    pub error_rules: PlatformErrorRulesDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPlatformsResponse {
+    pub catalog_version: u64,
+    pub platforms: Vec<PlatformConfigDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamKeyConfigDto {
+    pub upstream_key_id: String,
+    pub platform_id: ProviderKind,
+    pub secret_ref: String,
+    #[serde(default = "default_pooled_mode_ipc")]
+    pub access_mode: MappingMode,
+    #[serde(default)]
+    pub base_url_override: Option<String>,
+    #[serde(default)]
+    pub rpm_limit: Option<u64>,
+    #[serde(default)]
+    pub tpm_limit: Option<u64>,
+    #[serde(default)]
+    pub rpd_limit: Option<u64>,
+    #[serde(default)]
+    pub proactive_shift_pct: Option<u8>,
+    #[serde(default = "default_true_ipc")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub priority: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListUpstreamKeysResponse {
+    pub catalog_version: u64,
+    pub keys: Vec<UpstreamKeyConfigDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkuKeyBindingDto {
+    pub upstream_key_id: String,
+    #[serde(default)]
+    pub rpm_limit: Option<u64>,
+    #[serde(default)]
+    pub tpm_limit: Option<u64>,
+    #[serde(default)]
+    pub rpd_limit: Option<u64>,
+    #[serde(default)]
+    pub proactive_shift_pct: Option<u8>,
+    #[serde(default)]
+    pub priority: u16,
+    #[serde(default = "default_true_ipc")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterSkuDto {
+    pub sku_id: String,
+    pub internal_name: String,
+    pub appearance_name: String,
+    #[serde(default = "default_pooled_mode_ipc")]
+    pub access_mode: MappingMode,
+    pub platform_id: ProviderKind,
+    pub upstream_model_id: String,
+    #[serde(default = "default_usd_ipc")]
+    pub provider_currency: String,
+    #[serde(default = "default_usd_ipc")]
+    pub seller_currency: String,
+    #[serde(default = "default_fx_ipc")]
+    pub manual_fx_rate_micros: i64,
+    pub buy_input_nano_per_1m: NanoUsd,
+    pub buy_output_nano_per_1m: NanoUsd,
+    pub base_sell_input_nano_per_1m: NanoUsd,
+    pub base_sell_output_nano_per_1m: NanoUsd,
+    #[serde(default = "default_cache_read_bps_ipc")]
+    pub cache_read_ratio_bps: u32,
+    #[serde(default = "default_cache_write_bps_ipc")]
+    pub cache_write_ratio_bps: u32,
+    #[serde(default = "default_ratio_full_ipc")]
+    pub reasoning_output_ratio_bps: u32,
+    #[serde(default)]
+    pub lifecycle_status: SkuLifecycleStatus,
+    #[serde(default)]
+    pub replaced_by_sku_id: Option<String>,
+    #[serde(default)]
+    pub retire_at_ms: Option<i64>,
+    #[serde(default)]
+    pub fallback_sku_ids: Vec<String>,
+    #[serde(default)]
+    pub key_bindings: Vec<SkuKeyBindingDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRouterSkusResponse {
+    pub catalog_version: u64,
+    pub skus: Vec<RouterSkuDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkuCapacityStatusDto {
+    pub upstream_key_id: String,
+    pub sku_id: String,
+    pub platform_id: ProviderKind,
+    pub enabled: bool,
+    pub quarantined: bool,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<i64>,
+    pub rpm_used: u64,
+    pub tpm_used: u64,
+    pub rpd_used: u64,
+    pub rpm_limit: u64,
+    pub tpm_limit: u64,
+    pub rpd_limit: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkuCapacityResponse {
+    pub catalog_version: u64,
+    pub entries: Vec<SkuCapacityStatusDto>,
+}
+
+// --- ledger-ctrl.sock Live SKU, Reseller Catalog, Account & Key CRUD (DEC-035, DEC-036, DEC-039) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertLedgerSkuRequest {
+    pub sku_id: String,
+    pub internal_name: String,
+    pub appearance_name: String,
+    #[serde(default = "default_pooled_mode_ipc")]
+    pub access_mode: MappingMode,
+    pub platform_id: ProviderKind,
+    pub upstream_model_id: String,
+    #[serde(default = "default_usd_ipc")]
+    pub provider_currency: String,
+    #[serde(default = "default_usd_ipc")]
+    pub seller_currency: String,
+    #[serde(default = "default_fx_ipc")]
+    pub manual_fx_rate_micros: i64,
+    pub buy_input_nano_per_1m: NanoUsd,
+    pub buy_output_nano_per_1m: NanoUsd,
+    pub base_sell_input_nano_per_1m: NanoUsd,
+    pub base_sell_output_nano_per_1m: NanoUsd,
+    #[serde(default = "default_cache_read_bps_ipc")]
+    pub cache_read_ratio_bps: u32,
+    #[serde(default = "default_cache_write_bps_ipc")]
+    pub cache_write_ratio_bps: u32,
+    #[serde(default = "default_ratio_full_ipc")]
+    pub reasoning_output_ratio_bps: u32,
+    #[serde(default)]
+    pub fallback_sku_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerSkuRecord {
+    pub sku_id: String,
+    pub internal_name: String,
+    pub appearance_name: String,
+    pub access_mode: MappingMode,
+    pub allows_stateful: bool,
+    pub platform_id: ProviderKind,
+    pub upstream_model_id: String,
+    pub provider_currency: String,
+    pub seller_currency: String,
+    pub manual_fx_rate_micros: i64,
+    pub buy_input_nano_per_1m: NanoUsd,
+    pub buy_output_nano_per_1m: NanoUsd,
+    pub base_sell_input_nano_per_1m: NanoUsd,
+    pub base_sell_output_nano_per_1m: NanoUsd,
+    pub cache_read_ratio_bps: u32,
+    pub cache_write_ratio_bps: u32,
+    pub reasoning_output_ratio_bps: u32,
+    pub lifecycle_status: SkuLifecycleStatus,
+    #[serde(default)]
+    pub replaced_by_sku_id: Option<String>,
+    #[serde(default)]
+    pub retire_at_ms: Option<i64>,
+    #[serde(default)]
+    pub fallback_sku_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListLedgerSkusResponse {
+    pub skus: Vec<LedgerSkuRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeprecateSkuRequest {
+    pub old_sku_id: String,
+    pub replacement_sku: UpsertLedgerSkuRequest,
+    pub retire_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeprecateSkuResponse {
+    pub old_sku_id: String,
+    pub replacement_sku_id: String,
+    pub retire_at_ms: i64,
+    pub resellers_migrated: usize,
+    pub notifications_queued: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResellerCatalogSettingsDto {
+    pub account_id: String,
+    pub auto_add_new_skus: bool,
+    pub default_input_markup_bps: u32,
+    pub default_output_markup_bps: u32,
+    pub can_alias_models: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetResellerSettingsRequest {
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateResellerSettingsRequest {
+    pub account_id: String,
+    pub auto_add_new_skus: bool,
+    pub default_input_markup_bps: u32,
+    pub default_output_markup_bps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertResellerSkuRequest {
+    pub account_id: String,
+    pub sku_id: String,
+    pub enabled: bool,
+    pub input_markup_bps: u32,
+    pub output_markup_bps: u32,
+    #[serde(default)]
+    pub custom_appearance_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListResellerCatalogRequest {
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResellerCatalogItemDto {
+    pub sku_id: String,
+    pub access_mode: MappingMode,
+    pub allows_stateful: bool,
+    pub lifecycle_status: SkuLifecycleStatus,
+    #[serde(default)]
+    pub replaced_by_sku_id: Option<String>,
+    #[serde(default)]
+    pub retire_at_ms: Option<i64>,
+    pub parent_appearance_name: String,
+    pub effective_appearance_name: String,
+    pub can_edit_appearance_name: bool,
+    pub enabled: bool,
+    pub buy_input_nano_per_1m: NanoUsd,
+    pub buy_output_nano_per_1m: NanoUsd,
+    pub input_markup_bps: u32,
+    pub output_markup_bps: u32,
+    pub sell_input_nano_per_1m: NanoUsd,
+    pub sell_output_nano_per_1m: NanoUsd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListResellerCatalogResponse {
+    pub settings: ResellerCatalogSettingsDto,
+    pub items: Vec<ResellerCatalogItemDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAccountRequest {
+    pub id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub email: String,
+    pub password_hash: String,
+    #[serde(default)]
+    pub low_balance_alert_nano: NanoUsd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAccountStatusRequest {
+    pub account_id: String,
+    pub status: NodeStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCanAliasModelsRequest {
+    pub account_id: String,
+    pub can_alias_models: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateVirtualKeyRequest {
+    pub id: String,
+    pub account_id: String,
+    #[serde(default)]
+    pub parent_key_id: Option<String>,
+    #[serde(default = "default_pooled_mode_ipc")]
+    pub access_mode: MappingMode,
+    #[serde(default)]
+    pub product_id: Option<String>,
+    pub raw_key: String,
+    pub name: String,
+    #[serde(default)]
+    pub fallback_mode: FallbackMode,
+    #[serde(default)]
+    pub pinned_slot_id: Option<String>,
+    #[serde(default)]
+    pub credit_limit_nano: Option<NanoUsd>,
+    #[serde(default)]
+    pub max_child_keys: u32,
+    #[serde(default)]
+    pub rpm_limit: Option<u32>,
+    #[serde(default)]
+    pub tpm_limit: Option<u64>,
+    #[serde(default = "default_max_concurrency_ipc")]
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub max_tokens_cap: Option<u64>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_ips: Option<Vec<String>>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateVirtualKeyResponse {
+    pub id: String,
+    pub key_prefix: String,
+    pub access_mode: MappingMode,
+    pub fallback_mode: FallbackMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetVirtualKeyStatusRequest {
+    pub virtual_key_id: String,
+    pub status: NodeStatus,
+}
+
+const fn default_true_ipc() -> bool {
+    true
+}
+
+const fn default_max_session_len_ipc() -> usize {
+    256
+}
+
+const fn default_rpm_ipc() -> u64 {
+    300
+}
+
+const fn default_tpm_ipc() -> u64 {
+    2_000_000
+}
+
+const fn default_rpd_ipc() -> u64 {
+    50_000
+}
+
+const fn default_proactive_pct_ipc() -> u8 {
+    90
+}
+
+const fn default_cooldown_sec_ipc() -> u64 {
+    30
+}
+
+const fn default_ttft_ms_ipc() -> u64 {
+    20_000
+}
+
+const fn default_pooled_mode_ipc() -> MappingMode {
+    MappingMode::Pooled1ToMany
+}
+
+fn default_usd_ipc() -> String {
+    "USD".to_string()
+}
+
+const fn default_fx_ipc() -> i64 {
+    1_000_000
+}
+
+const fn default_cache_read_bps_ipc() -> u32 {
+    1_000
+}
+
+const fn default_cache_write_bps_ipc() -> u32 {
+    12_500
+}
+
+const fn default_ratio_full_ipc() -> u32 {
+    10_000
+}
+
+const fn default_max_concurrency_ipc() -> u32 {
+    5
 }
 
 // --- secrets-rt.sock & secrets-ctrl.sock (DEC-032) ---

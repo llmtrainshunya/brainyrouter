@@ -177,6 +177,16 @@ pub enum EndpointKind {
     Stateful,
 }
 
+/// SKU lifecycle status governing scheduled price-change & retirement cutovers (`DEC-035`, `DEC-036`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkuLifecycleStatus {
+    #[default]
+    Active,
+    Deprecated,
+    Retired,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +250,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ProviderKind::TencentTokenhub).unwrap(),
             "\"tencent_tokenhub\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SkuLifecycleStatus::Deprecated).unwrap(),
+            "\"deprecated\""
         );
     }
 }

@@ -25,17 +25,17 @@
   - **Commercial:** Protects supplier confidentiality and decouples customer-facing keys from upstream account changes.
 
 ### DEC-003: Recursive Key Derivation Tree, Dedicated `1:1` vs. Pooled `1:Many` & 3-Mode Fallback Policy
-- **Status:** Accepted (Revised from initial no-failover design after OpenRouter / TokenHub / Gemini platform study)
+- **Status:** Accepted (Revised — simplified Core-first SKU & per-`(upstream_key_id, sku_id)` capacity model)
 - **Decision:**
   - **Key Derivation Tree:** All issued keys form a recursive tree (`Platform -> Reseller -> Sub-Reseller -> ... -> End-User`) with **no artificial business cap** on nesting depth (enforcing strict cycle prevention + defensive recursion guard of `64`).
-  - **Dedicated `1:1` (and Stateful API SKU):** Strictly pinned to a single `UpstreamSlot` with zero cross-account failover (state/identity tied to that exact key).
-  - **Pooled `1:Many` (Separate Router Module):** Downstream keys route over a `RoutingPool` of multiple `UpstreamSlot`s (e.g., multiple Tencent TokenHub accounts + OpenRouter fallback) using:
-    1. **Proactive Local Capacity Accounting & Circuit Breakers:** In-memory sliding-window `RPM`, `TPM`, `RPD`, and spend-window tracking per `UpstreamSlot` shifts traffic *before* hitting `429`, plus `Retry-After` (+ jitter) cooldowns on reactive `429`/`5xx` responses. Control plane exposes `Total Pool Capacity` vs. `Sold/Active Downstream Key Capacity`.
-    2. **3-Tier Fallback Cascade:** (Tier 1) Same-platform multi-account pool -> (Tier 2) Cross-platform same-model fallback (e.g., TokenHub -> OpenRouter) -> (Tier 3) Configured model-level fallback.
-  - **Customer-Selectable Fallback Policy per API Key (Solves Margin-on-Fallback Techno-Commercially):** When creating an API key, the customer selects one of 3 modes:
-    1. **`strict` (Strict Price Protection — No Fallback):** Primary route only; if anything fails, the request drops. Zero price variance, zero margin risk.
-    2. **`auto` (Price-Bounded Auto Fallback):** Router automatically falls back across accounts, platforms, or fallback models **only while the serving route's price remains within the customer's allowed price ceiling** (and margin-safe for platform/resellers); fails if all remaining healthy routes cost more.
-    3. **`no_fail` (No-Fail High-Availability API):** Router exhausts all healthy fallback routes (platform & model level) to complete the task **even if the fallback route costs more**; billed transparently at the **actual serving route/model's price** (with reseller markups applied and serving model stamped on response/logs) so platform and resellers never suffer negative margins.
+  - **Dedicated `1:1` (and Stateful API SKU):** Strictly pinned to a single `UpstreamKey` (`slot_id`) with zero cross-account failover (`INV-R1`).
+  - **Pooled `1:Many`:** Downstream keys route over the SKU's bound `UpstreamKey`(s) and Admin-configured ordered `fallback_sku_ids` (e.g., SKU `101` Tencent DeepSeek Flash -> SKU `102` OpenRouter DeepSeek Flash):
+    1. **Core First, Advanced Later:** Core tracks per-`(upstream_key_id, sku_id)` `RPM`/`TPM`/`RPD` limits (auto-filled from Platform defaults, editable per key+SKU, plus optional account-wide key cap), reactive `429`/`5xx` cooldowns, and explicit SKU fallback chains. Advanced proactive `90%` load shifting and weighted multi-key balancing layer cleanly on top.
+    2. **3-Tier Fallback Cascade:** (Tier 1) Same-SKU healthy keys -> (Tier 2/3) Admin-configured ordered `fallback_sku_ids` (cross-platform same model -> fallback model).
+  - **End-User-Only Runtime Fallback Policy (`strict` / `auto` / `no_fail`):** Applies **only** to transient availability failures (`429`, RPM/TPM, `5xx`, network — never scheduled price-change replacements) and is selected **only by final end-users (`role = user`)**:
+    1. **`strict`:** Primary SKU only; drops on failure.
+    2. **`auto`:** Falls back across `fallback_sku_ids` **only while both input and output buy rates stay `<=` the primary SKU's buy rates** (`INV-R2`).
+    3. **`no_fail`:** Exhausts healthy `fallback_sku_ids` even if pricier; billed using the fallback SKU's base sell price + each reseller's original SKU `%` markup (resellers never need to see or configure hidden fallback SKUs) and stamps `X-Brainy-Served-Model`.
 
 ### DEC-004: Shared-Key Isolation (`1:Many`) — Direct-Key Experience
 - **Status:** Accepted
@@ -44,12 +44,12 @@
   - For providers that support sticky routing & prompt caching (e.g., OpenRouter), namespace `session_id` / `x-session-id` and `prompt_cache_key` (`br_<vk_hash>:<caller_session>`, $\le 256$ chars) so customers never collide in cache buckets while keeping full multi-session sticky routing.
   - Only inject provider-specific fields declared supported in the upstream's Capability Profile (so strict OpenAI-compatible upstreams do not reject unknown fields).
 
-### DEC-005: Stateful APIs as a Separate Dedicated `1:1` Product SKU
-- **Status:** Accepted
-- **Decision:** Stateful upstream endpoints (`/v1/files`, `/v1/threads`, `/v1/assistants`, `/v1/vector_stores`, `/v1/batches`, and `/v1/responses` with `store: true` or `previous_response_id`) are offered **only as a separate Dedicated `1:1` Product** in the product catalog.
+### DEC-005: Stateful APIs & Unified SKU Access Modes (`1:Many` vs. `1:1`)
+- **Status:** Accepted (Revised — merged separate `products` abstraction into first-class `skus` + `virtual_keys`)
+- **Decision:** Stateful upstream endpoints (`/v1/files`, `/v1/threads`, `/v1/assistants`, `/v1/vector_stores`, `/v1/batches`, and `/v1/responses` with `store: true` or `previous_response_id`) are offered **only on Dedicated `1:1` SKUs** (`access_mode = dedicated_1_to_1`).
 - **Techno-Commercial Impact:**
-  - **Commercial:** Prevents cross-tenant data leakage cleanly at the product level and positions dedicated stateful access as a distinct tier.
-  - **Technical:** The product definition prohibits creating `1:Many` child keys on stateful products, and the gateway enforces an endpoint/parameter capability gate on all `1:Many` keys.
+  - **Commercial:** Admin and Reseller UIs manage one unified catalog concept (**SKUs**), each explicitly typed as `1:Many` (stateless pooled) or `1:1` (dedicated stateful-capable).
+  - **Technical:** `1:1` SKUs prohibit `1:Many` child-key splitting, require a `pinned_upstream_key_id`, and `brainy-gateway` rejects stateful endpoints on all `1:Many` keys with `403`.
 
 ### DEC-006: Protocol Scope & Streaming Reliability
 - **Status:** Accepted (v1 Scope)
@@ -59,10 +59,10 @@
   - **Streaming Hygiene:** Always inject `stream_options: {"include_usage": true}` when streaming, forward SSE chunks unbuffered (`Flush`), support long TTFT timeouts for reasoning models, handle upstream SSE keepalives (e.g., `: OPENROUTER PROCESSING`), and waive billing on empty-stream upstream failures.
 
 ### DEC-007: Mid-Stream Disconnect Handling (Techno-Commercial)
-- **Status:** Accepted (Refining resumable details with feature list)
+- **Status:** Accepted (Confirmed)
 - **Decision:** Solved jointly across technical streaming and billing:
-  - **Default Mode (Cancel-on-Disconnect):** When a client disconnects mid-stream, immediately cancel the upstream HTTP request to stop further token generation, count already-streamed tokens locally (with optional async upstream generation-ID reconciliation), and bill input + partial generated tokens.
-  - **Opt-In Resumable Stream Mode (Planned):** Allow clients to opt into detached completion where chunks buffer in a short-TTL store keyed by `request_id` so the client can reconnect and retrieve the rest of the output; commercially, opt-in detached completions bill 100% of generated tokens regardless of whether the client reconnects.
+  - **Default Mode (Cancel-on-Disconnect):** When a client disconnects mid-stream, immediately cancel the upstream HTTP request to stop further generation, and log & bill **whatever tokens upstream reports/bills** (falling back to locally counted streamed tokens only if upstream omits final usage) regardless of whether the client finished reading the stream.
+  - **Opt-In Resumable Stream Mode (Planned v1.5):** Allow clients to opt into detached completion buffered by `request_id`; commercially bills 100% of generated tokens regardless of reconnection.
 
 ---
 
@@ -251,17 +251,17 @@
   3. **Provider Quirks Corpus (`QUIRKS.md` + redacted fixtures):** Permanent institutional memory of real-world upstream edge cases (e.g., OpenRouter `200 OK` inline SSE errors, TokenHub `402xxx` codes).
   4. **Zero-Side-Effect `router.explain` RPC / CLI:** Outputs resolved merged config + ordered candidate plan without sending live upstream traffic.
 
-### DEC-035: Effective-Dated Pricing SSOT & Temporal Rate-Card History
-- **Status:** Accepted
-- **Decision:** Prevent split-brain pricing between `brainy-router` and `brainy-ledger` using strict single-ownership + immutable SCD Type 2 rate cards:
-  - **Supply Catalog & Schedule SSOT (`brainy-router`):** Platform TOML + overrides own upstream model IDs, `RPM`/`TPM` caps, and **effective-dated supply prices** (`effective_from` UTC timestamps supporting scheduled future price changes). `brainy-router` keeps only active/upcoming schedules in RAM and never stores historical financial records.
-  - **Permanent History & Commercial Waterfall SSOT (`brainy-ledger`):** `brainy-router` atomically pushes schedule updates via `ledger.sync_supply_schedule` into append-only **`model_price_versions`** and **`reseller_markup_versions`** tables (`effective_from`, `effective_until`) in `ledger.db` (never overwritten). Every `ledger_entries` row and `usage_logs.db` row permanently stamps `price_version_id` and exact unit rates frozen at request start.
-  - **Zero-Conflict Midnight Cutovers:** In-flight requests crossing an `effective_from` boundary settle on their frozen start snapshot; new requests switch atomically across both `brainy-router` and `brainy-ledger` at the exact UTC timestamp, while `PriceChangeScheduled` alerts notify resellers ahead of time.
+### DEC-035: Immutable SKU Pricing & Supply Schedule Compatibility
+- **Status:** Accepted (Revised — simplified physical-stock SKU pricing model)
+- **Decision:** Every SKU carries immutable `buy_input_nano_per_1m` / `buy_output_nano_per_1m` and `base_sell_input_nano_per_1m` / `base_sell_output_nano_per_1m` (`base_sell >= buy`) at creation time.
+  - **No In-Place Price Mutation:** Once a SKU is created, its base buy/sell rates are immutable. Price changes are modeled by creating a new SKU and scheduling replacement via `DEC-036` (keeping legacy `model_price_versions` / `ledger.sync_supply_schedule` backward-compatible for TOML-only boots).
+  - **Reseller Catalog Packaging (`DEC-011` / `DEC-019`):** Resellers configure SKU-wise non-negative `%` markups (`input_markup_bps`, `output_markup_bps`) and choose in their Reseller Panel whether brand-new Admin SKUs auto-add with their default `%` markup (`auto_add_new_skus = true`, default) or enter disabled for manual activation. Custom per-level `appearance_name` is supported at every hop in schema, gated by Admin's per-reseller `can_alias_models` flag (parent's appearance name carries forward read-only when off).
 
-### DEC-036: Model / SKU Retirement & Automatic Replacement Migration
-- **Status:** Accepted (Schema-Ready in v1, Full Workflow Planned for v1.5)
-- **Decision:** Treat **price changes on an existing SKU** (`DEC-035` effective-dated rate cards) separately from **SKU / model retirement & replacement** (e.g., retiring an old model/product SKU and automatically migrating downstream callers to a replacement SKU, regardless of whether price changed).
-- **Schema Readiness:** Include optional lifecycle columns on `models` and `products` (`lifecycle_status: active | deprecated | retired`, `replaced_by_id`, `retire_at`) so v1.5 can transparently route deprecated/retired SKUs to their replacement (stamping `X-Brainy-Migrated-From` + billing at the replacement SKU's active rate + notifying resellers) with zero breaking migration.
+### DEC-036: Unified SKU Price-Change, Retirement & Automatic Replacement Cutover
+- **Status:** Accepted (Promoted to v1 Core)
+- **Decision:** Price updates and model retirements use one unified workflow: Admin creates a replacement SKU (e.g., SKU `103` with the new price), marks old SKU `101` `deprecated` with `replaced_by_sku_id = 103` and cutover timestamp `retire_at`.
+  - **Reseller Auto-Carry-Forward:** Every reseller's existing `enabled` flag, `%` markup, and custom `appearance_name` automatically carry forward from `101` to `103`.
+  - **Opt-Out Notice Window:** `brainy-ledger` queues white-labeled `sku_price_change_scheduled` notifications (`brainy-notify`) to every affected reseller **and** end-user under them (showing each recipient's own visible appearance name and post-markup new price). Callers may disable their API key before `retire_at`; otherwise at `now >= retire_at` traffic automatically switches to `103` at the new price (stamping `X-Brainy-Migrated-From`), independent of `strict`/`auto`/`no_fail`.
 
 ### DEC-037: UI Design System, Self-Hosted Typography (`Plus Jakarta Sans`), China-Safe Zero-CDN & Mandatory v1 i18n
 - **Status:** Accepted (Updates `DEC-015` / `features.md` i18n phasing from v2 -> **v1 mandatory**)
@@ -278,12 +278,18 @@
   - **3-Tier SMTP Routing:** (1) Platform ops & Root -> Reseller notices use `notify/smtp_admin`; (2) Default Reseller -> End-User emails use an untraceable generic no-reply mailbox (`notify/smtp_reseller_generic`) displaying the reseller's `brand_name` with zero BrainyRouter trace; (3) Optional per-reseller custom SMTP (`notify/smtp_reseller_<account_id>`) overrides Tier 2 when configured.
   - **Astro / Cloudflare Pages / n8n Readiness:** `brainy-api` provides dynamic per-tenant CORS from `allowed_origins_json`, public `/api/v1/public/tenants/:slug/{config,models}`, tenant-aware signup, and idempotent `POST /api/v1/admin/resellers/onboard` for Google Forms -> Apps Script -> n8n -> GitHub/Astro automation.
 
+### DEC-039: Live Admin/Reseller CRUD Over `-ctrl.sock` & Per-`(UpstreamKey, SKU)` Capacity Model
+- **Status:** Accepted
+- **Decision:** Move `brainy-router` from startup-only TOML topology to live mutable state (`RwLock` + optional atomic persistence file) driven over `router-ctrl.sock` (`router.upsert_platform`, `router.upsert_upstream_key`, `router.upsert_sku`, `router.sku_capacity`, `router.list_*`), paired with `ledger-ctrl.sock` CRUD (`ledger.upsert_sku`, `ledger.deprecate_sku`, `ledger.list_skus`, `ledger.get_reseller_settings`, `ledger.update_reseller_settings`, `ledger.upsert_reseller_sku`, `ledger.list_reseller_catalog`, `ledger.create_account`, `ledger.create_virtual_key`, etc.) mapped 1:1 to Admin/Reseller UI workflows in `docs/UI-API-MAP.md`.
+  - **Per-`(UpstreamKey, SKU)` Limits:** Rate limits (`RPM`, `TPM`, `RPD`) live on each `(upstream_key_id, sku_id)` binding—autofilled from Platform defaults when Admin creates a SKU, editable per key+SKU—with optional account-wide key cap when `platform.enforce_account_cap = true`.
+  - **Pending Follow-Up:** Reseller Store Settings + voucher credit/debit accounting model (`DEC-017`) will be finalized in the dedicated Ledger & Billing deep dive.
+
 ---
 
 ## Next Steps (Implementation Roadmap)
 1. **Core Engine (Waves 0–6 — Completed & Verified):** `brainy-types`, `brainy-ipc`, `brainy-secrets`, `brainy-ledger`, `brainy-router`, `brainy-gateway`, `brainy-notify`, `brainy-meter`, `brainy-init`, `Containerfile`, `brainyrouter.def`.
-2. **Router & SKU Refinement (Dedicated Deep Dive):** Upgrade `brainy-router` to per-`(slot_id, sku_id)` RPM/TPM/RPD tracking + first-class live SKU CRUD (`router.upsert_sku`, `router.upsert_slot`, `router.sku_capacity`) + aligned Routing/SKU UI.
-3. **Wave 7 External Surfaces:** Build `brainy-api` (4 REST surfaces + 3-tier SMTP + Stripe + n8n hooks) + self-hosted M3 i18n Preact console (`web/`) + later `brainy-sitegen` (Astro + Cloudflare Pages).
+2. **Router & SKU Core Refinement (Current):** First-class SKUs, per-`(upstream_key_id, sku_id)` quotas, live `router-ctrl.sock` & `ledger-ctrl.sock` CRUD, scheduled SKU replacement cutovers, reseller catalog settings, and `docs/UI-API-MAP.md`.
+3. **Ledger & Billing Deep Dive (Next):** Finalize voucher credit/debit funding & reseller store invoicing workflow before building `brainy-api` + self-hosted M3 i18n Preact console (`web/`) + `brainy-sitegen`.
 
 
 

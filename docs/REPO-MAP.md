@@ -12,6 +12,7 @@
 | `docs/CONTRACTS-AND-INVARIANTS.md` | Doc (T1) | Design-by-Contract (`PRE`/`POST`/`INV-*`) for all modules | `<= 180` lines |
 | `docs/DECISIONS.md` | Doc (T1) | Compact decision index (`DEC-001`..`DEC-038`) & living constraints | `<= 140` lines |
 | `docs/TASK-PLAYBOOKS.md` | Doc (T2) | Surgical 3–5 step recipes for recurring modular changes | `<= 100` lines |
+| `docs/UI-API-MAP.md` | Doc (Ref) | Admin, Reseller & End-User M3 UI screens mapped to `-ctrl.sock` IPC CRUD | `DEC-037`, `DEC-039` |
 | `Cargo.toml` | Config | Cargo workspace root, shared deps & zero-panic/unsafe lints | Single source of truth |
 | `Cargo.lock` | Config | Pinned workspace dependency lockfile for hermetic builds | Committed with manifests |
 | `.cargo/config.toml` | Config | Defines `cargo xtask` workspace runner alias | Local quality gate |
@@ -26,22 +27,24 @@
 | `config/providers/openrouter.toml` | Config | OpenRouter capabilities, keepalives, scrub terms, effective-dated prices | `DEC-034`, `DEC-035` |
 | `config/providers/tencent_tokenhub.toml` | Config | Tencent TokenHub capabilities, account limits, scrub terms, prices | `DEC-034`, `DEC-035` |
 | `migrations/ledger/0001_init.sql` | SQL | Initial `ledger.db` WAL DDL (tree, temporal prices, BLAKE3 chain, outbox) | `DEC-033`, `DEC-035`, `DEC-036` |
+| `migrations/ledger/0002_skus_and_reseller_catalog.sql` | SQL | Immutable `skus`, `reseller_sku_catalog`, reseller default markups & access modes | `DEC-035`, `DEC-036`, `DEC-039` |
 | `migrations/usage_logs/0001_init.sql` | SQL | Initial `usage_logs.db` WAL DDL (two-sided meters & drift snapshots) | `DEC-008`, `DEC-015` |
 | `crates/brainy-types/Cargo.toml` | L0 | Shared pure domain primitives manifest (zero I/O, zero workspace deps) | Inherits workspace lints |
 | `crates/brainy-types/AGENTS.md` | L0 (T0) | Local boot card for `brainy-types` | `<= 45` lines |
 | `crates/brainy-types/SPEC.md` | L0 (T1) | Exact domain primitive types & rounding spec | `<= 120` lines |
-| `crates/brainy-types/src/lib.rs` | L0 | `NanoUsd(i64)`, `RequestId` (UUIDv7), `NodeStatus`/`FallbackMode`/`MappingMode`/`ProviderKind` | Zero-float arithmetic |
+| `crates/brainy-types/src/lib.rs` | L0 | `NanoUsd(i64)`, `RequestId` (UUIDv7), `NodeStatus`/`FallbackMode`/`MappingMode`/`ProviderKind`/`SkuLifecycleStatus` | Zero-float arithmetic |
 | `crates/brainy-ipc/Cargo.toml` | L1 | `AF_UNIX` framed JSON RPC & contract types manifest | Depends only on L0 |
 | `crates/brainy-ipc/AGENTS.md` | L1 (T0) | Local boot card for `brainy-ipc` | `<= 45` lines |
 | `crates/brainy-ipc/SPEC.md` | L1 (T1) | Wire framing (`[u32 len][UTF-8 JSON]`), `v: 1` envelope & RPC spec | `<= 120` lines |
 | `crates/brainy-ipc/src/lib.rs` | L1 | Crate root re-exporting envelope, framing, messages, socket client/server | Public IPC surface |
 | `crates/brainy-ipc/src/envelope.rs` | L1 | Additive `v: 1` `IpcRequest` / `IpcResponse` / `IpcError` wire structs | Unknown-field tolerant |
 | `crates/brainy-ipc/src/framing.rs` | L1 | Async length-prefixed frame reader/writer (`MAX_FRAME_BYTES = 4 MiB`) | Bounded memory guard |
-| `crates/brainy-ipc/src/messages.rs` | L1 | Typed hot-path & control payloads (`ledger.*`, `router.*`, `secrets.*`, `outbox.*`, `meter.*`, `notify.*`) | Canonical module I/O |
+| `crates/brainy-ipc/src/messages.rs` | L1 | Typed hot-path & control CRUD payloads (`ledger.*`, `router.*`, `secrets.*`, `outbox.*`, `meter.*`, `notify.*`) | Canonical module I/O |
 | `crates/brainy-ipc/src/transport.rs` | L1 | Minimal `AF_UNIX` bounded-concurrency server & retrying `IpcClient` | Hot-swap resilient |
 | `crates/brainy-ipc/tests/contract_golden.rs` | L1 | Golden v1 JSON fixture round-trip & unknown-field forward-compat tests | Anti-drift contract gate |
 | `crates/brainy-ipc/tests/fixtures/ipc_v1/preflight_request.json` | L1 | Golden v1 fixture for `ledger.preflight` request | Backward-compat vector |
 | `crates/brainy-ipc/tests/fixtures/ipc_v1/route_decision.json` | L1 | Golden v1 fixture for `router.select_route` response | Backward-compat vector |
+| `crates/brainy-ipc/tests/fixtures/ipc_v1/upsert_router_sku.json` | L1 | Golden v1 fixture for `router.upsert_sku` request | Backward-compat vector |
 | `crates/brainy-secrets/Cargo.toml` | L2 | Post-Quantum `age` (`ML-KEM-768 + X25519`) secret vault manifest | L0 + L1 only |
 | `crates/brainy-secrets/AGENTS.md` | L2 (T0) | Local boot card for `brainy-secrets` | `<= 45` lines |
 | `crates/brainy-secrets/SPEC.md` | L2 (T1) | PQ encryption, caller-scope ACLs & `Zeroize` contract | `<= 120` lines |
@@ -49,8 +52,9 @@
 | `crates/brainy-secrets/src/main.rs` | L2 | Daemon serving `secrets-rt.sock` & `secrets-ctrl.sock` | Graceful shutdown |
 | `crates/brainy-ledger/Cargo.toml` | L2 | Single-writer SQLite WAL financial sequencer manifest | Zero-float arithmetic |
 | `crates/brainy-ledger/AGENTS.md` | L2 (T0) | Local boot card for `brainy-ledger` | `<= 45` lines |
-| `crates/brainy-ledger/SPEC.md` | L2 (T1) | Waterfall billing, temporal pricing, vouchers & BLAKE3 chain spec | `<= 120` lines |
-| `crates/brainy-ledger/src/db.rs` | L2 | SQLite WAL pragmas, migration runner, 32-byte BLAKE3 chain & verifier | `INV-L1`, `INV-L2` |
+| `crates/brainy-ledger/SPEC.md` | L2 (T1) | Waterfall billing, immutable SKUs, reseller catalog, vouchers & BLAKE3 chain spec | `<= 120` lines |
+| `crates/brainy-ledger/src/catalog.rs` | L2 | Immutable SKU catalog, scheduled cutover notices & reseller packaging/aliasing | `DEC-019`, `DEC-035`, `DEC-036` |
+| `crates/brainy-ledger/src/db.rs` | L2 | SQLite WAL pragmas, migration runner (`0001`–`0002`), BLAKE3 chain & verifier | `INV-L1`, `INV-L2` |
 | `crates/brainy-ledger/src/lib.rs` | L2 | `LedgerEngine` & `LedgerSequencer`: preflight, settle, refund, vouchers, outbox | `DEC-009`–`DEC-036` |
 | `crates/brainy-ledger/src/main.rs` | L2 | Daemon serving `ledger-rt.sock` & `ledger-ctrl.sock` + reservation reaper | Least-privilege sockets |
 | `crates/brainy-router/Cargo.toml` | L2 | Declarative provider router & capacity accounting manifest | L0 + L1 only |

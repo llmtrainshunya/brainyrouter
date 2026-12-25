@@ -30,41 +30,41 @@
 
 ---
 
-## 4. `brainy-ledger` (Layer 2 — Sequencer, Key Tree, Pricing & Vouchers)
+## 4. `brainy-ledger` (Layer 2 — Sequencer, Key Tree, SKU Catalog & Vouchers)
 - **PRE:**
-  - `ledger-rt.sock` accepts ONLY `ledger.preflight`, `ledger.settle`, `ledger.refund`.
-  - `ledger-ctrl.sock` accepts control/read RPCs (`CreateKey`, `UpdatePrice`, `TopUp`, `Voucher`, `ledger.stream_entries`, `outbox.pull`/`ack`, `ledger.credit_external`, `ledger.debit_payout`).
+  - `ledger-rt.sock` accepts ONLY `ledger.preflight`, `ledger.settle`, `ledger.refund`, `ledger.balance_query`.
+  - `ledger-ctrl.sock` accepts control/CRUD RPCs (`ledger.upsert_sku`, `ledger.deprecate_sku`, `ledger.list_skus`, `ledger.get_reseller_settings`, `ledger.update_reseller_settings`, `ledger.upsert_reseller_sku`, `ledger.list_reseller_catalog`, `ledger.create_account`, `ledger.set_account_status`, `ledger.set_can_alias_models`, `ledger.create_virtual_key`, `ledger.set_virtual_key_status`, `ledger.sync_supply_schedule`, `ledger.stream_entries`, `outbox.pull`/`ack`, `ledger.credit_external`, `ledger.debit_payout`, `ledger.verify_integrity`).
   - Every mutation carries a UUIDv7 `request_id` idempotency key.
 - **POST:**
-  - `ledger.preflight` atomically verifies ancestor `status` enums (`active`), per-key RPM/TPM/concurrency/IP/model/stateful gates, freezes per-hop price snapshot, and creates a TTL-bounded `Reservation`.
-  - `ledger.settle` atomically commits N-level waterfall `ledger_entries` (allowing 1-request grace overdraft on unpredictable output), releases concurrency lease, and writes `UsageEvent` + triggered `LowBalanceEvent` to `outbox_events` in ONE SQLite WAL transaction.
+  - `ledger.preflight` atomically resolves caller appearance name → canonical `sku_id` (following `replaced_by_sku_id` when `now >= retire_at`), verifies ancestor `status` (`active`), `1:Many`/`1:1` stateful gate, per-key RPM/TPM/concurrency/IP/SKU gates, freezes per-hop price snapshot, and creates a TTL-bounded `Reservation`.
+  - `ledger.settle` atomically commits N-level waterfall `ledger_entries` (allowing 1-request grace overdraft; on `no_fail` fallback applies each reseller's original SKU `%` markup onto the served fallback SKU's base sell price), releases concurrency lease, and writes `UsageEvent` + triggered `LowBalanceEvent` to `outbox_events` in ONE SQLite WAL transaction.
 - **INV-L1 (Conservation):** `SUM(ledger_entries.amount_nano) == accounts.balance_nano` per account at all times (verified by periodic checksum).
 - **INV-L2 (Immutability & Hash Chain):** `ledger_entries` rows are never updated/deleted; every row stores 32-byte `BLAKE3(prev_hash || seq || request_id || account_id || entry_type || amount_nano || balance_after_nano || created_at)`.
 - **INV-L3 (Idempotency):** Repeated `settle`, `refund`, `credit_external`, or `redeem_voucher` with the same `request_id` is a safe no-op returning the original receipt.
-- **INV-L4 (Prepaid & Non-Negative Margin):** `sell_price >= buy_price` (`markup_bps >= 0`) at every hop; reseller-minted vouchers escrow face value from the issuer wallet at mint time.
+- **INV-L4 (Prepaid & Non-Negative Margin):** `base_sell >= buy` on every SKU and `markup_bps >= 0` at every reseller hop; SKU buy/sell prices are immutable after creation (price changes create a new SKU via `ledger.deprecate_sku`).
 - **INV-L5 (Tree Safety):** Arbitrary N-level recursion with strict cycle rejection and defensive depth ceiling `<= 64`; `float_arithmetic = "deny"` crate-wide.
 - **INV-L6 (Crash Recovery):** Unsettled `reservations` expire after TTL via compensating `reservation_expired` entries.
 - **INV-L7 (Read Isolation):** Read-only queries (`stream_entries`, catalog reads) use concurrent SQLite WAL readers—never blocking the single-writer sequencer.
-- **INV-L8 (Effective-Dated Pricing History):** `model_price_versions` and `reseller_markup_versions` are append-only (`effective_from`, `effective_until`); every `ledger_entries` & usage log row stamps `price_version_id` frozen at request start (`DEC-035`).
+- **INV-L8 (Immutable SKU & Replacement History):** SKU prices never mutate in-place (`DEC-035`/`DEC-036`); deprecated SKUs auto-carry forward reseller markups/names to `replaced_by_sku_id`, emit white-labeled notices to affected resellers & end-users, and freeze in-flight snapshots.
 
 ---
 
-## 5. `brainy-router` (Layer 2 — Pools, Capacity & 3-Mode Fallback)
-- **PRE:** `router.select_route` supplies `mapping_mode`, `requested_model`, `fallback_mode`, `max_allowed_buy_price_nano`, `excluded_slot_ids`, and `key_tag_hash`.
-- **POST:** Returns a healthy `RouteDecision` with decrypted auth header (fetched via `secrets-rt.sock` `upstream/*`), capability-profile-compliant `user`/`session_id`/`prompt_cache_key` ($\le 256$ chars), `price_version_id`, and `route_buy_price`, OR `RouteReject`, and emits a structured internal `RouteTrace`. `router.report_outcome` updates sliding-window RPM/TPM/spend trackers and `Retry-After` (+ jitter) circuit breakers.
-- **INV-R1 (`1:1` Strict Pinning):** `dedicated_1_to_1` keys NEVER fail over to another `UpstreamSlot`.
-- **INV-R2 (3-Mode Fallback Semantics):** `strict` = 0 fallbacks; `auto` = fallback only while serving price `<= ceiling` and margin-safe; `no_fail` = exhausts healthy pool/platform/approved-model fallbacks and flags `is_fallback = true` + `served_model`.
-- **INV-R3 (Secret Isolation):** `brainy-router` stores only `secret_ref` in its config—never writes raw upstream keys to disk or logs.
-- **INV-R4 (Declarative SSOT & Debuggability):** Provider rules & supply schedules live in two-layer TOML (`config/providers/*.toml` + runtime overrides), pushed one-way to `brainy-ledger`; time-dependent logic uses injected `Clock`, and `router.explain` performs zero-side-effect dry-run resolution (`DEC-034`, `DEC-035`).
+## 5. `brainy-router` (Layer 2 — Platforms, Upstream Keys, Per-`(Key, SKU)` Quotas & Fallback)
+- **PRE:** `router.select_route` supplies `mapping_mode`, `requested_model` (canonical `sku_id`), `fallback_mode`, `max_allowed_buy_price_nano`, `max_allowed_buy_output_price_nano`, `excluded_slot_ids`, and `key_tag_hash`. `router-ctrl.sock` serves live CRUD (`router.list_platforms`, `router.upsert_platform`, `router.list_upstream_keys`, `router.upsert_upstream_key`, `router.list_skus`, `router.upsert_sku`, `router.sku_capacity`, `router.slot_status`, `router.explain`, `router.sync_schedule`).
+- **POST:** Returns a healthy `RouteDecision` with decrypted auth header (fetched via `secrets-rt.sock` `upstream/*`), capability-profile-compliant `user`/`session_id`/`prompt_cache_key` ($\le 256$ chars), `served_sku_id`, `route_buy_*` & `route_base_sell_*` rates, and internal `RouteTrace`. `router.report_outcome` reconciles token deltas (zero double-counting) and updates `(slot_id, sku_id)` cooldowns / slot quarantines.
+- **INV-R1 (`1:1` Strict Pinning):** `dedicated_1_to_1` keys NEVER fail over to another `UpstreamKey` or fallback SKU.
+- **INV-R2 (3-Mode Fallback Semantics):** `strict` = primary SKU only; `auto` = fallback across `fallback_sku_ids` ONLY while **both** `buy_input <= input_ceiling` AND `buy_output <= output_ceiling`; `no_fail` = exhausts healthy `fallback_sku_ids` and flags `is_fallback = true` + `served_sku_id` + fallback rates.
+- **INV-R3 (Secret Isolation):** `brainy-router` stores only `secret_ref`—never writes raw upstream keys to disk or logs.
+- **INV-R4 (Per-`(Key, SKU)` Accounting & Debuggability):** Tracks `RPM`/`TPM`/`RPD` per `(upstream_key_id, sku_id)` (autofilled from Platform defaults, plus optional account-wide cap); uses injected `RouterClock`; `router.explain` performs zero-side-effect dry-run resolution (`DEC-034`, `DEC-039`).
 
 ---
 
 ## 6. `brainy-gateway` (Layer 3 — Data Plane Edge Proxy)
 - **PRE:** Inbound OpenAI-compatible HTTP/S request with `Bearer sk-br-...`, valid compressed/uncompressed body within size limit.
-- **POST:** Streams upstream response directly to client (unbuffered `Flush`), injects `X-Brainy-Request-Id` and `X-Brainy-Served-Model`, reports outcome to `brainy-router`, settles or refunds with `brainy-ledger`.
+- **POST:** Streams upstream response directly to client (unbuffered `Flush`), injects `X-Brainy-Request-Id`, `X-Brainy-Served-Model`, and `X-Brainy-Migrated-From` (when SKU cutover fired), reports outcome to `brainy-router` with `est_tokens_reserved`, settles or refunds with `brainy-ledger`.
 - **INV-G1 (Zero IPC Streaming):** SSE bytes flow strictly `Upstream <-> brainy-gateway <-> Client`.
 - **INV-G2 (White-Label Hygiene):** Scrubs upstream provider names ("OpenRouter", "Tencent"), key IDs, and raw upstream `401`/`402`/`429` details before responding.
-- **INV-G3 (Disconnect Safety):** On client disconnect (default mode), cancels upstream request immediately and settles using local streamed-token fallback count.
+- **INV-G3 (Disconnect Safety):** On client disconnect (default mode), cancels upstream immediately and bills whatever tokens upstream reports/bills (falling back to locally counted streamed tokens if usage is omitted).
 - **INV-G4 (Stateful Gate):** Rejects stateful endpoints (`/v1/files`, `/v1/threads`, `/v1/assistants`, `/v1/vector_stores`, `/v1/batches`, `/v1/responses` with `store: true`/`previous_response_id`) on `pooled_1_to_many` keys with `403`.
 - **INV-G5 (PQC TLS):** Inbound & outbound TLS use `rustls` + `aws-lc-rs` preferring `X25519MLKEM768`.
 

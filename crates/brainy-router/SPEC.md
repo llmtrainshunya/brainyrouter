@@ -1,24 +1,23 @@
 # SPEC.md — `brainy-router`
 
 ## Purpose & Boundaries
-- Loads two-layer declarative provider TOML profiles (`config/providers/*.toml` + optional runtime override TOML) with `catalog_version` (`DEC-034`).
-- Pushes effective-dated supply schedules one-way to `brainy-ledger` (`ledger.sync_supply_schedule`, `DEC-035`).
-- Serves `router-rt.sock` (`router.select_route`, `router.report_outcome`, `router.list_models`) and `router-ctrl.sock` (`router.explain`, `router.sync_schedule`, `router.slot_status`).
+- Seeds Platform profiles from `config/providers/*.toml` (+ optional runtime override / persisted state file) and supports live Admin CRUD over `router-ctrl.sock` (`DEC-034`, `DEC-039`).
+- Pushes legacy effective-dated supply schedules via `ledger.sync_supply_schedule` (`DEC-035`) while serving first-class SKUs with immutable buy/base-sell rates and explicit ordered `fallback_sku_ids`.
+- Serves `router-rt.sock` (`router.select_route`, `router.report_outcome`, `router.list_models`) and `router-ctrl.sock` (`router.list_platforms`, `router.upsert_platform`, `router.list_upstream_keys`, `router.upsert_upstream_key`, `router.list_skus`, `router.upsert_sku`, `router.sku_capacity`, `router.slot_status`, `router.explain`, `router.sync_schedule`).
 
 ## Routing Algorithm & Invariants
-1. **Dedicated 1:1 (`MappingMode::Dedicated1To1`):** Strictly resolves `pinned_slot_id`. If missing, disabled, in cooldown, or excluded -> return error immediately. ZERO fallback (`INV-R1`).
-2. **Pooled 1:Many (`MappingMode::Pooled1ToMany`):** Evaluates candidates in strict order while recording every skip/pick into `RouteTrace`:
-   - **Tier 1 (Primary Platform Slots):** Healthy slots for `requested_model` on its primary provider, sorted by lowest active load ratio.
-   - **Tier 2 (Cross-Platform Same Model):** Healthy slots for `requested_model` on secondary providers.
-   - **Tier 3 (Explicit Fallback Models):** Configured `fallback_models` across healthy slots.
-3. **3-Mode Commercial Guard (`DEC-021`):**
-   - `strict`: Tier 1 primary slot ONLY (no Tier 2, no Tier 3; retry fails immediately if primary slot is excluded or unhealthy).
-   - `auto`: Allows Tier 1 -> Tier 2 -> Tier 3 ONLY if active candidate `base_input_nano_per_1m <= max_allowed_buy_price_nano` (`INV-R2`).
-   - `no_fail`: Allows Tier 1 -> Tier 2 -> Tier 3 regardless of price ceiling.
-4. **Proactive Sliding-Window Capacity & Circuit Breakers (`DEC-019`):**
-   - Tracks 60-second `RPM` & `TPM` and 24-hour `RPD` per `(slot_id, model)`.
-   - Shifts traffic proactively before hitting upstream `429` once projected usage exceeds `proactive_shift_pct` (default `90%`).
-   - On `429`/`5xx`, applies `(slot_id, model)` cooldown using `Retry-After` (+ deterministic jitter) or provider `default_cooldown_sec`. On `401`/`402`/`403` (or fatal body marker), quarantines the entire `slot_id`.
-5. **Capability-Gated Identity Injection:**
-   - Injects `user`, `session_id`, `prompt_cache_key` (clamped to `<= max_session_id_len`) and `include_usage` strictly per provider `[capabilities]` flags.
-6. **`router.explain`:** Dry-run evaluation producing full `RouteTrace` with zero state mutation.
+1. **SKU Cutover Resolution (`DEC-036`):** If a requested SKU is `retired`, or `deprecated` with `now >= retire_at_ms`, transparently follow `replaced_by_sku_id` (cycle-guarded) before routing.
+2. **Dedicated 1:1 (`MappingMode::Dedicated1To1`):** Strictly resolves `pinned_slot_id` bound to the target SKU. If missing, disabled, quarantined, in cooldown, or excluded -> return error immediately. ZERO fallback (`INV-R1`).
+3. **Pooled 1:Many (`MappingMode::Pooled1ToMany`):** Evaluates candidates in strict order while recording every skip/pick into `RouteTrace`:
+   - **Tier 1 (Primary SKU Keys):** Healthy `key_bindings` on the resolved SKU, sorted by lowest active `(upstream_key_id, sku_id)` load ratio and priority.
+   - **Tier 2/3 (Configured Fallback SKUs):** Walks Admin-configured `fallback_sku_ids` in order across their healthy `key_bindings` (with legacy `ProviderCatalog` + `RoutingPool` fallback preserved for TOML-only configs).
+4. **3-Mode Runtime Failure Guard (`DEC-003` — end-user keys only):**
+   - `strict`: Tier 1 primary SKU ONLY (no fallback SKU).
+   - `auto`: Allows fallback SKUs ONLY if **both** `buy_input_nano_per_1m <= max_allowed_buy_price_nano` AND `buy_output_nano_per_1m <= max_allowed_buy_output_price_nano` (`INV-R2`).
+   - `no_fail`: Exhausts healthy `fallback_sku_ids` regardless of price ceiling; returns `served_sku_id`, `route_buy_*`, and `route_base_sell_*` rates.
+5. **Per-`(UpstreamKey, SKU)` Capacity & Circuit Breakers (`DEC-039`):**
+   - Tracks 60-second `RPM` & `TPM` and 24-hour `RPD` per `(upstream_key_id, sku_id)` (limits autofilled from Platform defaults when omitted), plus optional account-wide key cap when `platform.enforce_account_cap = true`.
+   - `select_route` records provisional request + `est_tokens`; `report_outcome` reconciles only the token delta (`actual - est_reserved`) without double-counting `RPM`/`RPD`.
+   - On `429`/`5xx`, applies `(upstream_key_id, sku_id)` cooldown using `Retry-After` (+ deterministic jitter) or `default_cooldown_sec`. On `401`/`402`/`403` (or fatal body marker), quarantines the entire `upstream_key_id`.
+6. **Capability-Gated Identity Injection & `router.explain`:**
+   - Injects `user`, `session_id`, `prompt_cache_key` (clamped `<= max_session_id_len`) and `include_usage` strictly per Platform `[capabilities]`. `router.explain` performs zero-side-effect dry-run tracing.

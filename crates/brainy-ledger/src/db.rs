@@ -13,6 +13,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use thiserror::Error;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/ledger/0001_init.sql");
+const MIGRATION_0002: &str =
+    include_str!("../../../migrations/ledger/0002_skus_and_reseller_catalog.sql");
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -60,21 +62,24 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
              applied_at INTEGER NOT NULL
          );",
     )?;
-    let applied: Option<i64> = conn
-        .query_row(
-            "SELECT version FROM schema_migrations WHERE version = 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if applied.is_none() {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(MIGRATION_0001)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, strftime('%s','now') * 1000)",
-            [],
-        )?;
-        tx.commit()?;
+    let migrations: &[(i64, &str)] = &[(1, MIGRATION_0001), (2, MIGRATION_0002)];
+    for &(version, sql) in migrations {
+        let applied: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                params![version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if applied.is_none() {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, strftime('%s','now') * 1000)",
+                params![version],
+            )?;
+            tx.commit()?;
+        }
     }
     Ok(())
 }
