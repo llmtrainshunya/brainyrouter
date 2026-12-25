@@ -2,7 +2,7 @@
 
 > Compact Tier-1 index linking canonically to full ADRs in root [`decisions.md`](../decisions.md) and [`architecture.md`](../architecture.md). Append new constraints to the Living Constraints table below.
 
-## Key Decisions Index (`DEC-001`–`DEC-033`)
+## Key Decisions Index (`DEC-001`–`DEC-038`)
 
 | ID | Decision Summary | Status |
 |---|---|---|
@@ -42,10 +42,12 @@
 | `DEC-034` | Router debuggability: declarative two-layer provider TOML profiles, per-request `RouteTrace`, virtual `Clock` replay scenarios, `QUIRKS.md`, `router.explain` | Accepted |
 | `DEC-035` | Effective-dated pricing SSOT: `brainy-router` TOML schedule (`effective_from`) -> one-way push to immutable `model_price_versions` / `reseller_markup_versions` in `ledger.db` | Accepted |
 | `DEC-036` | Model/SKU retirement & automatic replacement migration (`lifecycle_status`, `replaced_by_id`, `retire_at` schema-ready in v1; auto-migration workflow in v1.5) | Accepted (v1.5) |
+| `DEC-037` | UI: M3 + clean 2-col layout, self-hosted `Plus Jakarta Sans` + `JetBrains Mono` (zero Google/external CDN, China-safe), mandatory v1 `i18n` (`en`/`zh-CN`/`zh-TW`/`ja`) | Accepted |
+| `DEC-038` | 3-tier white-label SMTP (Admin / Generic No-Reply / Custom Reseller in `brainy-secrets`), `reseller_profiles` table, Astro/Cloudflare/n8n tenant hooks | Accepted |
 
 ---
 
-## Living Constraints (`C-01`–`C-14`)
+## Living Constraints (`C-01`–`C-15`)
 
 | ID | Category | Hard Constraint | Enforced By |
 |---|---|---|---|
@@ -63,3 +65,4 @@
 | `C-12` | No Auto-FX Shocks | Sudden FX shifts between `provider_currency` and `seller_currency` are handled manually | Product rule (`DEC-012`) |
 | `C-13` | Prepaid Only | Zero in-platform postpaid credit lines in v1 (offline postpaid stays outside system) | `brainy-ledger` preflight |
 | `C-14` | Trunk-Based Flow | Small, always-green merges to `main`; every commit passes `cargo xtask check` | `.github/workflows/ci.yml` |
+| `C-15` | China-Safe Self-Hosted UI | Zero external Google Fonts / CDN runtime requests; all fonts (`Plus Jakarta Sans`, `JetBrains Mono`), CSS & icons self-hosted | Build / CSP (`DEC-037`) |

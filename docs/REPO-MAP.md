@@ -5,12 +5,12 @@
 | Path | Layer | 1-Line Responsibility | Key Contract / Exports |
 |---|---|---|---|
 | `AGENTS.md` | Doc (T0) | Repo-wide AI agent boot card, layer matrix, commands, rules | `<= 90` lines |
-| `decisions.md` | Doc (Ref) | Complete canonical ADR log (`DEC-001`–`DEC-036`) | Product & arch history |
+| `decisions.md` | Doc (Ref) | Complete canonical ADR log (`DEC-001`–`DEC-038`) | Product & arch history |
 | `features.md` | Doc (Ref) | Unified techno-commercial feature matrix (`v1`/`v1.5`/`v2`/`Skip`) | Scope source of truth |
 | `architecture.md` | Doc (Ref) | Container topology, IPC specs, SQLite WAL DDL, RAM budget | System blueprint |
 | `docs/REPO-MAP.md` | Doc (T1) | Complete file & crate index (this file) | `<= 110` lines |
 | `docs/CONTRACTS-AND-INVARIANTS.md` | Doc (T1) | Design-by-Contract (`PRE`/`POST`/`INV-*`) for all modules | `<= 180` lines |
-| `docs/DECISIONS.md` | Doc (T1) | Compact decision index (`DEC-001`..`DEC-036`) & living constraints | `<= 140` lines |
+| `docs/DECISIONS.md` | Doc (T1) | Compact decision index (`DEC-001`..`DEC-038`) & living constraints | `<= 140` lines |
 | `docs/TASK-PLAYBOOKS.md` | Doc (T2) | Surgical 3–5 step recipes for recurring modular changes | `<= 100` lines |
 | `Cargo.toml` | Config | Cargo workspace root, shared deps & zero-panic/unsafe lints | Single source of truth |
 | `Cargo.lock` | Config | Pinned workspace dependency lockfile for hermetic builds | Committed with manifests |

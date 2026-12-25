@@ -263,15 +263,27 @@
 - **Decision:** Treat **price changes on an existing SKU** (`DEC-035` effective-dated rate cards) separately from **SKU / model retirement & replacement** (e.g., retiring an old model/product SKU and automatically migrating downstream callers to a replacement SKU, regardless of whether price changed).
 - **Schema Readiness:** Include optional lifecycle columns on `models` and `products` (`lifecycle_status: active | deprecated | retired`, `replaced_by_id`, `retire_at`) so v1.5 can transparently route deprecated/retired SKUs to their replacement (stamping `X-Brainy-Migrated-From` + billing at the replacement SKU's active rate + notifying resellers) with zero breaking migration.
 
+### DEC-037: UI Design System, Self-Hosted Typography (`Plus Jakarta Sans`), China-Safe Zero-CDN & Mandatory v1 i18n
+- **Status:** Accepted (Updates `DEC-015` / `features.md` i18n phasing from v2 -> **v1 mandatory**)
+- **Decision:**
+  - **Design System:** Role-adaptive lightweight Preact + Tailwind CSS console (`web/`) combining **Material Design 3** interaction primitives (tonal surfaces, navigation drawer, tactile switches, dialogs, snackbars) with a calm, high-whitespace two-column settings hierarchy.
+  - **Self-Hosted Typography (China-Safe):** Use open-source **`Plus Jakarta Sans`** (SIL OFL, bundled locally via `@fontsource-variable/plus-jakarta-sans`) for UI text, **`JetBrains Mono`** (`@fontsource-variable/jetbrains-mono`) for keys/prices/model patterns (`tabular-nums`), and clean CJK fallbacks (`PingFang SC` / `Microsoft YaHei` / self-hosted `Noto Sans SC`).
+  - **Zero External Runtime CDNs:** NEVER load Google Fonts, `fonts.gstatic.com`, or external JS/CSS/icon CDNs at browser load time (which are blocked in mainland China); all fonts, CSS, and inline SVG Material icons MUST be downloaded at build time and served directly from `brainy-api`.
+  - **Multi-Language (`i18n`) in v1:** All UI copy must use flat locale dictionaries (`en`, `zh-CN`, `zh-TW`, `ja`, extensible) with live language switching from v1.
+
+### DEC-038: 3-Tier White-Label SMTP, `reseller_profiles` Split & Astro/Cloudflare/n8n Storefront Hooks
+- **Status:** Accepted
+- **Decision:**
+  - **Metadata vs. Secrets Split:** Store non-secret reseller configuration in `reseller_profiles` in `ledger.db` (`tenant_slug`, branding, `primary_domain`, `allowed_origins_json`, legal/docs links, `sitegen_repo_url`, `smtp_mode`, `smtp_secret_ref`); store ALL SMTP passwords strictly in `brainy-secrets` (`scope="notify"`).
+  - **3-Tier SMTP Routing:** (1) Platform ops & Root -> Reseller notices use `notify/smtp_admin`; (2) Default Reseller -> End-User emails use an untraceable generic no-reply mailbox (`notify/smtp_reseller_generic`) displaying the reseller's `brand_name` with zero BrainyRouter trace; (3) Optional per-reseller custom SMTP (`notify/smtp_reseller_<account_id>`) overrides Tier 2 when configured.
+  - **Astro / Cloudflare Pages / n8n Readiness:** `brainy-api` provides dynamic per-tenant CORS from `allowed_origins_json`, public `/api/v1/public/tenants/:slug/{config,models}`, tenant-aware signup, and idempotent `POST /api/v1/admin/resellers/onboard` for Google Forms -> Apps Script -> n8n -> GitHub/Astro automation.
+
 ---
 
 ## Next Steps (Implementation Roadmap)
-1. **Build Core Engine (Unix Modules First — Playbook 1):**
-   - Module #1: `brainy-secrets` (`age` PQ file-per-secret store over `AF_UNIX`, caller-scoped namespaces, `zeroize`).
-   - Module #2: `brainy-router` (declarative `config/providers/*.toml`, `Clock` trait, `RouteTrace`, `router.explain`, proactive RPM/TPM windows, `Retry-After` circuit breakers, `strict`/`auto`/`no_fail` 3-mode fallback, `QUIRKS.md`).
-   - Module #3: `brainy-ledger` (single-writer sequencer, N-level tree, effective-dated `model_price_versions` & `reseller_markup_versions`, TTL reservations, vouchers, `BLAKE3` hash-chained immutable ledger, transactional outbox).
-   - Module #4: `brainy-gateway` (OpenAI HTTPS/SSE proxy over `X25519MLKEM768`, disconnect cancel, white-label scrubber) + `brainy-meter` + `brainy-notify` + `brainy-init` + Containerfile/Apptainer definition.
-2. **Design & Build External Surfaces Independently:** Finalize `brainy-api` external REST/UI surface + Preact console + `brainy-sitegen` (referencing `llmtrainshunya/ai-community-portal-pages`).
+1. **Core Engine (Waves 0–6 — Completed & Verified):** `brainy-types`, `brainy-ipc`, `brainy-secrets`, `brainy-ledger`, `brainy-router`, `brainy-gateway`, `brainy-notify`, `brainy-meter`, `brainy-init`, `Containerfile`, `brainyrouter.def`.
+2. **Router & SKU Refinement (Dedicated Deep Dive):** Upgrade `brainy-router` to per-`(slot_id, sku_id)` RPM/TPM/RPD tracking + first-class live SKU CRUD (`router.upsert_sku`, `router.upsert_slot`, `router.sku_capacity`) + aligned Routing/SKU UI.
+3. **Wave 7 External Surfaces:** Build `brainy-api` (4 REST surfaces + 3-tier SMTP + Stripe + n8n hooks) + self-hosted M3 i18n Preact console (`web/`) + later `brainy-sitegen` (Astro + Cloudflare Pages).
 
 
 
